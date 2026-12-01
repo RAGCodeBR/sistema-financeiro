@@ -1,0 +1,48 @@
+services:
+  fiscal:
+    build:
+      context: ../..
+      dockerfile: server/nfse/Dockerfile
+    environment:
+      NFSE_SECRETS_FILE: /run/secrets/fiscal.env
+      NFSE_ALLOWED_ORIGINS: ${NFSE_ALLOWED_ORIGINS:-https://ragcodebr.github.io}
+      NFSE_ENVIRONMENT: ${NFSE_ENVIRONMENT:-2}
+      NFSE_ENABLE_PRODUCTION: ${NFSE_ENABLE_PRODUCTION:-0}
+      NFSE_PRODUCTION_LAYOUT: ${NFSE_PRODUCTION_LAYOUT:-}
+    volumes:
+      - type: bind
+        source: /run/fincore-nfse/fiscal.env
+        target: /run/secrets/fiscal.env
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:8789/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+
+  https:
+    image: caddy:2-alpine
+    environment:
+      FISCAL_HOST: ${FISCAL_HOST:?configure o hostname público do serviço fiscal}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

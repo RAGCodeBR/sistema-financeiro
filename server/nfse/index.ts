@@ -8,7 +8,11 @@ import * as ASN1 from "asn1js";
 import * as libxml from "libxml2-wasm";
 import { SignedXml } from "xml-crypto";
 import { createFiscalHandler } from "../../supabase/functions/_shared/nfse-fiscal/handler.ts";
-import { FiscalError } from "../../supabase/functions/_shared/nfse-fiscal/model.ts";
+import {
+  FiscalError,
+  type FiscalEnvironment,
+  type DpsLayout,
+} from "../../supabase/functions/_shared/nfse-fiscal/model.ts";
 import { createRevocationChecker } from "../../supabase/functions/_shared/nfse-fiscal/revocation.ts";
 import { createXmlEngine } from "../../supabase/functions/_shared/nfse-fiscal/xml.ts";
 import { nodeNationalTransport } from "./https.ts";
@@ -17,6 +21,21 @@ import {
   validateFiscalServerAccess,
 } from "./auth.ts";
 const env = process.env;
+if (env.NFSE_SECRETS_FILE) process.loadEnvFile(env.NFSE_SECRETS_FILE);
+if (env.NFSE_ENVIRONMENT && !["1", "2"].includes(env.NFSE_ENVIRONMENT))
+  throw new Error("NFSE_ENVIRONMENT deve ser 1 ou 2");
+const environment: FiscalEnvironment = env.NFSE_ENVIRONMENT === "1" ? 1 : 2;
+const productionArmed = environment === 1 && env.NFSE_ENABLE_PRODUCTION === "1";
+const configuredLayout = env.NFSE_PRODUCTION_LAYOUT;
+if (
+  environment === 1 &&
+  configuredLayout !== "nt004" &&
+  configuredLayout !== "nt009"
+)
+  throw new Error(
+    "Confirme NFSE_PRODUCTION_LAYOUT antes de iniciar em produção",
+  );
+const layout = configuredLayout as DpsLayout;
 for (const name of [
   "SUPABASE_URL",
   "SUPABASE_SERVICE_ROLE_KEY",
@@ -46,13 +65,23 @@ for (const name of [
 ])
   schemas[name] = await readFile(
     new URL(
-      "../../supabase/functions/nfse-fiscal/schemas/" + name,
+      "../../supabase/functions/nfse-fiscal/schemas/" +
+        (environment === 1 ? layout + "/" : "") +
+        name,
       import.meta.url,
     ),
     "utf8",
   );
 const xml = createXmlEngine({ ...libxml, SignedXml }, schemas);
 const handler = createFiscalHandler({
+  environment,
+  production:
+    environment === 1
+      ? {
+          enabled: productionArmed,
+          layout,
+        }
+      : undefined,
   origins: env
     .NFSE_ALLOWED_ORIGINS!.split(",")
     .map((s) => s.trim())
@@ -65,6 +94,12 @@ const handler = createFiscalHandler({
     if (!error) return data;
     if (error.code === "42501")
       throw new FiscalError("FORBIDDEN", "Acesso fiscal não autorizado.", 403);
+    if (error.message.includes("NFSE_FISCAL_APPROVAL_REQUIRED"))
+      throw new FiscalError(
+        "FISCAL_APPROVAL_REQUIRED",
+        "A aprovação fiscal mudou. Revise a configuração de produção.",
+        409,
+      );
     if (error.message.includes("NFSE_CONFLICT"))
       throw new FiscalError(
         "CONFLICT",
@@ -99,7 +134,7 @@ const handler = createFiscalHandler({
       .map((s) => s.trim())
       .filter(Boolean),
   }),
-  transport: nodeNationalTransport(),
+  transport: nodeNationalTransport(undefined, environment),
   sign: xml.sign,
   verifyResult: xml.verifyResult,
 });
@@ -119,8 +154,8 @@ const server = http.createServer(
         outgoing.end(
           JSON.stringify({
             status: "ok",
-            environment: 2,
-            productionEnabled: false,
+            environment,
+            productionArmed,
             authConfigured: true,
           }),
         );
@@ -170,7 +205,9 @@ const server = http.createServer(
   },
 );
 server.listen(port, host, () =>
-  console.log(`NFS-e em homologação: http://${host}:${port}/nfse-fiscal`),
+  console.log(
+    `Serviço NFS-e no ambiente ${environment}: http://${host}:${port}/nfse-fiscal`,
+  ),
 );
 for (const signal of ["SIGINT", "SIGTERM"])
   process.on(signal, () =>

@@ -1,2 +1,4 @@
 # Keep the official XSD files byte-for-byte identical to their published hashes.
-supabase/functions/nfse-fiscal/schemas/*.xsd -text whitespace=-blank-at-eol,cr-at-eol
+supabase/functions/nfse-fiscal/schemas/**/*.xsd -text whitespace=-blank-at-eol,cr-at-eol
+server/nfse/deploy/*.sh text eol=lf
+server/nfse/deploy/*.service text eol=lf

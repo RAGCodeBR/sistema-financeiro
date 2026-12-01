@@ -51,6 +51,10 @@ export default function NfseHomologation({
       url?: string;
     } | null>(null);
   const documentUrl = useRef<string | null>(null);
+  const production = state.environment === 1;
+  const canSend =
+    state.transmissionAvailable !== false &&
+    (!production || state.productionEnabled);
   useEffect(
     () => () => {
       if (documentUrl.current) URL.revokeObjectURL(documentUrl.current);
@@ -65,7 +69,7 @@ export default function NfseHomologation({
     onBusy(true);
     onError("");
     try {
-      onChange(await service.execute(data));
+      onChange(await service.execute(data, state.environment));
       setConfirming(null);
     } catch (e) {
       onError(e instanceof Error ? e.message : "A operação não foi concluída.");
@@ -96,12 +100,11 @@ export default function NfseHomologation({
       let result = await service.download(
         e.id,
         format === "mirror" ? "xml" : format,
+        e.environment,
       );
       if (format === "mirror") {
         if (e.status !== "authorized" || !e.accessKey)
-          throw new Error(
-            "O espelho exige uma NFS-e autorizada em homologação.",
-          );
+          throw new Error("O espelho exige uma NFS-e autorizada.");
         const { readNfseMirror, createNfseMirrorPdf } = await import(
           "../lib/nfseMirror"
         );
@@ -110,6 +113,7 @@ export default function NfseHomologation({
             readNfseMirror(await result.blob.text(), {
               accessKey: e.accessKey,
               dpsId: e.dpsId,
+              environment: e.environment,
             }),
           ),
           filename: `ESPELHO-SEM-VALIDADE-FISCAL-DPS-${e.number}.pdf`,
@@ -159,16 +163,17 @@ export default function NfseHomologation({
   return (
     <section
       className="nf-panel nf-homologation"
-      aria-label="Homologação da emissão"
+      aria-label={production ? "Emissão em produção" : "Homologação da emissão"}
     >
       <header>
         <h3>
           <ShieldCheck />
-          Homologação da emissão
+          {production ? "Emissão em produção" : "Homologação da emissão"}
         </h3>
         <p>
-          Ambiente de testes · sem validade fiscal · emissão em produção
-          bloqueada.
+          {production
+            ? "Ambiente real do Emissor Nacional"
+            : "Ambiente de testes · sem validade fiscal"}
         </p>
       </header>
       <div className="nf-panel-body">
@@ -176,6 +181,12 @@ export default function NfseHomologation({
           <p className="nf-alert nf-warning" role="status">
             O envio de notas está indisponível neste site no momento. Histórico,
             cadastro, XML e espelho em PDF continuam disponíveis.
+          </p>
+        )}
+        {production && !state.productionEnabled && (
+          <p className="nf-alert nf-warning" role="status">
+            Envio bloqueado. A produção precisa de liberação do serviço e da
+            aprovação fiscal desta configuração, série e leiaute.
           </p>
         )}
         <div className="nf-homologation-actions">
@@ -189,7 +200,7 @@ export default function NfseHomologation({
             </b>
             <p>
               {connection
-                ? `Certificado: ${connection.revocationStatus === "good" && fresh ? "revogação conferida" : "verificação precisa ser atualizada"}. Convênio: ${connection.eligible === true ? "adesão confirmada" : connection.eligible === false ? "sem adesão ao emissor nacional" : "aguardando confirmação"}.`
+                ? `Certificado: ${connection.revocationStatus === "good" && fresh ? "revogação conferida" : "verificação precisa ser atualizada"}. Emissor Nacional: ${connection.details.simplesNationalRoute ? "rota nacional para ME/EPP do Simples" : connection.eligible === true ? "adesão confirmada" : connection.eligible === false ? "adesão não confirmada" : "aguardando confirmação"}.`
                 : "O teste consulta a cadeia do A1 e os parâmetros de Santos no ambiente nacional."}
             </p>
           </div>
@@ -242,7 +253,11 @@ export default function NfseHomologation({
         {state.canIssue && (
           <div className="nf-homologation-actions">
             <label className="nf-field">
-              <span>Rascunho salvo para teste</span>
+              <span>
+                {production
+                  ? "Rascunho de produção"
+                  : "Rascunho salvo para teste"}
+              </span>
               <select
                 value={selection}
                 onChange={(e) => {
@@ -266,7 +281,7 @@ export default function NfseHomologation({
               className="nf-button nf-primary"
               disabled={
                 busy ||
-                !transmissionAvailable ||
+                !canSend ||
                 !saved ||
                 Boolean(pending && pending.status !== "failed")
               }
@@ -281,7 +296,7 @@ export default function NfseHomologation({
               }
             >
               <FileCheck2 />
-              Preparar DPS de teste
+              {production ? "Preparar DPS" : "Preparar DPS de teste"}
             </button>
           </div>
         )}
@@ -293,7 +308,7 @@ export default function NfseHomologation({
         {state.emissions.length === 0 && (
           <p>
             Salve um rascunho com os dados completos do cliente e do serviço
-            para preparar o primeiro teste.
+            para preparar a primeira DPS.
           </p>
         )}
         {state.emissions.map((e) => {
@@ -304,10 +319,12 @@ export default function NfseHomologation({
             <article className="nf-homologation-record" key={e.id}>
               <div className="nf-homologation-actions">
                 <div>
-                  <b>{d?.customerName || "Cliente do teste"}</b>
+                  <b>{d?.customerName || "Cliente da DPS"}</b>
                   <p>
                     Série {String(e.series).padStart(5, "0")} · DPS {e.number} ·{" "}
-                    {labels[e.status] || e.status}
+                    {production && e.status === "authorized"
+                      ? "NFS-e autorizada"
+                      : labels[e.status] || e.status}
                   </p>
                   <small>{e.dpsId}</small>
                 </div>
@@ -358,7 +375,7 @@ export default function NfseHomologation({
                       <Download /> Espelho em PDF
                     </button>
                   )}
-                  {e.status === "authorized" && (
+                  {!production && e.status === "authorized" && (
                     <button
                       className="nf-button"
                       disabled={busy || !transmissionAvailable}
@@ -369,7 +386,10 @@ export default function NfseHomologation({
                   )}
                   {state.canIssue &&
                     transmissionAvailable &&
-                    ["sending", "unknown"].includes(e.status) && (
+                    (["sending", "unknown"].includes(e.status) ||
+                      (production &&
+                        e.status === "prepared" &&
+                        e.submissionAttempted)) && (
                       <button
                         className="nf-button"
                         disabled={busy}
@@ -378,20 +398,18 @@ export default function NfseHomologation({
                         Consultar resultado
                       </button>
                     )}
+                  {state.canIssue && canSend && e.status === "prepared" && (
+                    <button
+                      className="nf-button nf-primary"
+                      disabled={busy}
+                      onClick={() => setConfirming(e.id)}
+                    >
+                      <Send />
+                      Revisar envio
+                    </button>
+                  )}
                   {state.canIssue &&
-                    transmissionAvailable &&
-                    e.status === "prepared" && (
-                      <button
-                        className="nf-button nf-primary"
-                        disabled={busy}
-                        onClick={() => setConfirming(e.id)}
-                      >
-                        <Send />
-                        Revisar envio
-                      </button>
-                    )}
-                  {state.canIssue &&
-                    transmissionAvailable &&
+                    canSend &&
                     e.status === "unknown" &&
                     e.errors.some((error) => error.code === "E2404") && (
                       <button
@@ -424,15 +442,17 @@ export default function NfseHomologation({
                   )}
                 </p>
               )}
-              {state.canIssue && e.status === "prepared" && (
-                <button
-                  className="nf-button"
-                  disabled={busy}
-                  onClick={() => setConfirming("discard:" + e.id)}
-                >
-                  Descartar DPS preparada
-                </button>
-              )}
+              {state.canIssue &&
+                e.status === "prepared" &&
+                (!production || !e.submissionAttempted) && (
+                  <button
+                    className="nf-button"
+                    disabled={busy}
+                    onClick={() => setConfirming("discard:" + e.id)}
+                  >
+                    Descartar DPS preparada
+                  </button>
+                )}
               {e.errors.length > 0 && (
                 <ul>
                   {e.errors.map((error, i) => (
@@ -445,7 +465,11 @@ export default function NfseHomologation({
               {confirming === e.id && (
                 <div className="nf-alert nf-send-confirm">
                   <div>
-                    <b>Confirmar envio de teste?</b>
+                    <b>
+                      {production
+                        ? "Confirmar emissão de uma NFS-e real?"
+                        : "Confirmar envio de teste?"}
+                    </b>
                     <p>
                       Cliente: {d?.customerName} · Documento:{" "}
                       {d?.customerDocument} · Valor:{" "}
@@ -453,9 +477,9 @@ export default function NfseHomologation({
                       {d?.serviceDate}. Serviço: {d?.description}.
                     </p>
                     <p>
-                      Este envio usa o A1 da empresa no ambiente de homologação.
-                      Confira o XML antes de confirmar. Nenhuma nota de produção
-                      será emitida.
+                      {production
+                        ? "Confira o XML, o local da prestação, a incidência e as retenções. Confirme que o tomador é o destinatário do serviço. A autorização gera uma nota com validade fiscal."
+                        : "Este envio usa o A1 da empresa em homologação. Confira o XML antes de confirmar."}
                     </p>
                     <div className="nf-row-actions">
                       <button
@@ -467,16 +491,20 @@ export default function NfseHomologation({
                       </button>
                       <button
                         className="nf-button nf-primary"
-                        disabled={busy}
+                        disabled={busy || !canSend}
                         onClick={() =>
                           run({
                             action: "send",
                             id: e.id,
-                            confirmation: "ENVIAR HOMOLOGACAO",
+                            confirmation: production
+                              ? "ENVIAR PRODUCAO"
+                              : "ENVIAR HOMOLOGACAO",
                           })
                         }
                       >
-                        Confirmar envio em homologação
+                        {production
+                          ? "Confirmar emissão em produção"
+                          : "Confirmar envio em homologação"}
                       </button>
                     </div>
                   </div>

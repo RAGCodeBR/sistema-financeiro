@@ -172,7 +172,7 @@ Deno.serve(async (request) => {
     if (value) forwardHeaders.set(key, value);
   }
   try {
-    return await fetch(relayUrl, {
+    const response = await fetch(relayUrl, {
       method: request.method,
       headers: forwardHeaders,
       redirect: "error",
@@ -181,12 +181,20 @@ Deno.serve(async (request) => {
         ? {}
         : { body: request.body, duplex: "half" }),
     });
+    const contentType = response.headers.get("content-type") || "";
+    if (
+      contentType.includes("application/json") ||
+      (response.ok && contentType.includes("application/pdf"))
+    )
+      return response;
+    await response.body?.cancel();
+    throw new Error("Fiscal service returned an unexpected response format");
   } catch {
     return Response.json(
       {
         code: "FISCAL_SERVICE_UNAVAILABLE",
         error:
-          "O serviço de emissão está indisponível. Consulte o histórico antes de repetir um envio.",
+          "O serviço fiscal está iniciando ou temporariamente indisponível. Aguarde e atualize o histórico antes de repetir um envio.",
       },
       { status: 503, headers: cors },
     );

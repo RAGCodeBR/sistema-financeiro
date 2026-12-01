@@ -1,8 +1,11 @@
-# Serviço de homologação NFS-e (Node.js)
+# Serviço NFS-e (Node.js)
+
+O servidor inicia em homologação por padrão. A implantação em nuvem, a conexão direta de produção e a aprovação fiscal estão descritas em [NFS-e em produção](../../docs/nfse-producao.md).
+Para colocar a primeira VM no ar com o envio bloqueado, siga [Primeiro deploy do NFS-e](../../docs/nfse-primeiro-deploy.md).
 
 A Sefin de homologação exige HTTP/1.1 e uma negociação mTLS que o runtime Deno/Rustls do Supabase não concluiu nas consultas reais: HTTP/2 retornou `HTTP_1_1_REQUIRED`; HTTP/1.1 terminou em reset. A consulta idêntica com Node/OpenSSL e o mesmo A1 retornou HTTP 404 com E2404, resposta oficial indicando ausência da DPS. Não há desativação da validação TLS nem uso de algoritmos inseguros. [Discussão do runtime sobre mTLS/IIS](https://github.com/denoland/deno/issues/32245).
 
-O serviço Node reutiliza o handler fiscal, a validação do certificado/LCR, os schemas, a assinatura, a autenticação e as RPCs do Supabase. Só o transporte muda para `node:https`, com TLS 1.2 ou superior, validação do servidor, hosts fixos de homologação e tamanho de corpo explícito. Continua restrito a `tpAmb=2`. Não há reenvio automático de POST.
+O serviço Node reutiliza o handler fiscal, a validação do certificado/LCR, os schemas, a assinatura, a autenticação e as RPCs do Supabase. O transporte usa `node:https`, com TLS 1.2 ou superior, validação do servidor, hosts oficiais fixados por ambiente e tamanho de corpo explícito. Não há reenvio automático de POST.
 
 ## Desenvolvimento local
 
@@ -12,7 +15,7 @@ Execute `npm run dev:nfse` na raiz e mantenha também o Vite ativo. O bootstrap 
 
 O bootstrap captura internamente `projects api-keys --reveal --output json`: sem `--reveal`, a CLI devolvia uma representação não utilizável da chave secreta moderna. Nenhuma chave é impressa. O servidor verifica o acesso ao banco antes de começar a escutar, e o health só informa `authConfigured: true` após essa verificação. Erros de credencial técnica retornam `SERVER_AUTH_CONFIG`/HTTP 503; JWT de usuário inválido continua retornando 401, e perfil ausente retorna 403. Uma falha de configuração do servidor não deve ser apresentada como expiração do login.
 
-## Publicação futura
+## Publicação em homologação
 
 O backend Node ainda precisa ser hospedado para atender o site público. Há um Dockerfile, que deve ser construído com a raiz do repositório como contexto: `docker build -f server/nfse/Dockerfile -t fincore-nfse .`. O container foi preparado, mas a construção de uma imagem Docker não foi executada nesta máquina. Use HTTPS no provedor e configure secrets pelo painel/gestor de segredos:
 

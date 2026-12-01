@@ -1,0 +1,9 @@
+{
+  "url": "https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/producao-restrita/esquemas-xsd-producao-restrita-20261124.zip",
+  "sha256": {
+    "DPS_v1.01.xsd": "fe45e5250a48e519aba89fc6a472863b8e602ed957778fb64692804933a00d0c",
+    "tiposComplexos_v1.01.xsd": "3e72f4d443dfefb6c9eb97c97719261e2c0bba7a1542193729a1799ac3abdb96",
+    "tiposSimples_v1.01.xsd": "e20074f552b2000227adcc89492ed9485b776ea96695b693444001d70c441e0c",
+    "xmldsig-core-schema.xsd": "8c9792a056aedcadfc95bf16f2d7448a35da40df71533e20aea37d0329980c48"
+  }
+}

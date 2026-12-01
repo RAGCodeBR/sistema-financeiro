@@ -1,4 +1,4 @@
-import { FiscalError, ISSUER_CNPJ } from "./model.ts";
+import { FiscalError, ISSUER_CNPJ, type FiscalEnvironment } from "./model.ts";
 export const HOMOLOGATION_SEFIN =
   "https://sefin.producaorestrita.nfse.gov.br/API/SefinNacional";
 export const HOMOLOGATION_DANFSE =
@@ -7,6 +7,18 @@ export const HOMOLOGATION_PARAMETERS =
   "https://adn.producaorestrita.nfse.gov.br/parametrizacao";
 export const HOMOLOGATION_CNC =
   "https://adn.producaorestrita.nfse.gov.br/cnc/consulta";
+const nationalEndpoints = {
+  1: {
+    sefin: "https://sefin.nfse.gov.br/SefinNacional",
+    parameters: "https://adn.nfse.gov.br/parametrizacao",
+    cnc: "https://adn.nfse.gov.br/cnc/consulta",
+  },
+  2: {
+    sefin: HOMOLOGATION_SEFIN,
+    parameters: HOMOLOGATION_PARAMETERS,
+    cnc: HOMOLOGATION_CNC,
+  },
+};
 // Sefin advertises HTTP/2 but terminates mTLS requests with HTTP_1_1_REQUIRED.
 // Pin HTTP/1.1 before connecting; never retry a POST to negotiate protocol.
 export const nationalHttpClientOptions = (cert: string, key: string) => ({
@@ -52,12 +64,16 @@ export async function limitedBytes(response: Response, max: number) {
   }
   return result;
 }
-export function createNationalTransport(deps: {
-  createClient: (cert: string, key: string) => any;
-  fetch: (url: string, options: any) => Promise<Response>;
-  gzip: (text: string) => string;
-  gunzip: (base64: string) => string;
-}) {
+export function createNationalTransport(
+  deps: {
+    createClient: (cert: string, key: string) => any;
+    fetch: (url: string, options: any) => Promise<Response>;
+    gzip: (text: string) => string;
+    gunzip: (base64: string) => string;
+  },
+  environment: FiscalEnvironment = 2,
+) {
+  const endpoints = nationalEndpoints[environment];
   return (cert: string, key: string) => {
     const client = deps.createClient(cert, key);
     const call = async (
@@ -81,18 +97,18 @@ export function createNationalTransport(deps: {
           "INVALID_ROUTE",
           "Consulta nacional não permitida.",
         );
-      if (pdf && !/^\/\d{50}$/.test(path))
+      if (pdf && (environment === 1 || !/^\/\d{50}$/.test(path)))
         throw new FiscalError("INVALID_ROUTE", "Documento nacional inválido.");
       let response: Response;
       try {
         response = await deps.fetch(
           cnc
-            ? `${HOMOLOGATION_CNC}/cad?codMunicipio=${cnc[1]}&inscricaoFederal=${cnc[2]}`
+            ? `${endpoints.cnc}/cad?codMunicipio=${cnc[1]}&inscricaoFederal=${cnc[2]}`
             : (pdf
                 ? HOMOLOGATION_DANFSE
                 : parameter
-                  ? HOMOLOGATION_PARAMETERS
-                  : HOMOLOGATION_SEFIN) +
+                  ? endpoints.parameters
+                  : endpoints.sefin) +
                 (parameter ? path.replace("/parametros_municipais", "") : path),
           {
             method,
@@ -109,7 +125,7 @@ export function createNationalTransport(deps: {
       } catch {
         throw new FiscalError(
           "NATIONAL_UNAVAILABLE",
-          "Não foi possível concluir a comunicação com o ambiente nacional de homologação. Consulte o resultado antes de repetir um envio.",
+          "Não foi possível concluir a comunicação com o Emissor Nacional. Consulte o resultado antes de repetir um envio.",
           503,
         );
       }
@@ -144,7 +160,11 @@ export function createNationalTransport(deps: {
     return {
       query: (path: string) => call("GET", path),
       submit: (xml: string) => {
-        if (!/<tpAmb>2<\/tpAmb>/.test(xml) || /<tpAmb>1<\/tpAmb>/.test(xml))
+        const environments = [...xml.matchAll(/<tpAmb>([12])<\/tpAmb>/g)];
+        if (
+          environments.length !== 1 ||
+          environments[0][1] !== String(environment)
+        )
           throw new FiscalError(
             "PRODUCTION_DISABLED",
             "Emissão em produção desabilitada.",
@@ -205,10 +225,16 @@ export function nationalErrors(data: any): { code: string; message: string }[] {
       .slice(0, 1000),
   }));
 }
-export function dpsNotFound(result: any): boolean {
+export function dpsNotFound(
+  result: any,
+  environment: FiscalEnvironment = 2,
+): boolean {
   return (
     result?.status === 404 &&
-    result?.data?.tipoAmbiente !== 1 &&
+    (result?.data?.tipoAmbiente === environment ||
+      // The real SEFIN production endpoint reports 0 on the E2404 envelope.
+      result?.data?.tipoAmbiente === 0 ||
+      (environment === 2 && result?.data?.tipoAmbiente == null)) &&
     !result?.data?.chaveAcesso &&
     nationalErrors(result?.data).some((error) => error.code === "E2404")
   );

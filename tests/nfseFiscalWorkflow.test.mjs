@@ -18,7 +18,7 @@ import {
   rootPem,
   testPassword,
 } from "./helpers/nfseCertificateFixtures.mjs";
-let db, handler;
+let db, handler, fiscalDeps;
 const master = "11111111-1111-4111-8111-111111111111",
   operator = "22222222-2222-4222-8222-222222222222",
   issuer = "60371448000143";
@@ -50,8 +50,9 @@ const invoke = async (
   body,
   token = "master",
   origin = "https://local.test",
+  target = handler,
 ) => {
-  const r = await handler(
+  const r = await target(
     new Request("https://test/functions/v1/nfse-fiscal", {
       method: body ? "POST" : "GET",
       headers: {
@@ -93,6 +94,7 @@ before(async () => {
     "20261112160000_nfse_certificate_vault.sql",
     "20261113180000_nfse_homologation.sql",
     "20261113210000_nfse_retry_after_lookup.sql",
+    "20261201120000_nfse_production.sql",
   ])
     await db.exec(
       await readFile(
@@ -131,7 +133,7 @@ before(async () => {
     p_envelope: envelope,
     p_expected_id: null,
   });
-  handler = createFiscalHandler({
+  fiscalDeps = {
     origins: ["https://local.test"],
     keys,
     rootsPem: rootPem,
@@ -257,7 +259,8 @@ before(async () => {
       close: () => {},
     }),
     verifyResult: () => {},
-  });
+  };
+  handler = createFiscalHandler(fiscalDeps);
 });
 after(async () => db?.close());
 test("fiscal HTTP requires origin, verified user and master for transmission, never accepts production", async () => {
@@ -602,4 +605,155 @@ test("CNC controls IM in the signed DPS while leaving the issuer registration in
   } finally {
     cncMode = "absent";
   }
+});
+test("production requires approval, isolates its numbering and consults before sending or unlocking", async () => {
+  let posts = 0,
+    lookupStatus = 404,
+    outcome = "timeout";
+  const productionOptions = {
+    ...fiscalDeps,
+    environment: 1,
+    production: { enabled: true, layout: "nt004" },
+    transport: () => ({
+      close() {},
+      query: async (path) => {
+        if (path.startsWith("/cnc/"))
+          return {
+            status: 404,
+            data: {
+              TipoAmbiente: "PRODUCAO",
+              StatusProcessamento: "NENHUM_DOCUMENTO_LOCALIZADO",
+              Erros: [],
+            },
+          };
+        if (path.endsWith("/convenio"))
+          return {
+            status: 200,
+            data: { parametrosConvenio: { aderenteEmissorNacional: 0 } },
+          };
+        if (path.endsWith("/aliquota"))
+          return {
+            status: 200,
+            data: { aliquotas: { "17.01.01.021": [{ Aliq: 3 }] } },
+          };
+        assert.match(path, /^\/dps\/DPS\d{42}$/);
+        return lookupStatus === 404
+          ? {
+              status: 404,
+              data: { tipoAmbiente: 0, erro: { codigo: "E2404" } },
+            }
+          : { status: lookupStatus, data: {} };
+      },
+      submit: async (xml) => {
+        posts++;
+        assert.match(xml, /<tpAmb>1<\/tpAmb>/);
+        assert.doesNotMatch(xml, /TESTE DE HOMOLOGACAO|<finNFSe>/);
+        if (outcome === "timeout") throw new Error("synthetic timeout");
+        return {
+          status: 400,
+          data: { tipoAmbiente: 0, erros: [{ Codigo: "E_TEST" }] },
+        };
+      },
+    }),
+  };
+  const production = createFiscalHandler(productionOptions);
+  const locked = createFiscalHandler({
+    ...productionOptions,
+    production: { ...productionOptions.production, enabled: false },
+  });
+  const prod = (body, target = production) =>
+    invoke(
+      body ? { ...body, environment: 1 } : null,
+      "master",
+      "https://local.test",
+      target,
+    );
+  const state = (await prod()).data;
+  assert.equal(state.productionEnabled, false);
+  const config = await prod({
+    action: "config",
+    config: { ...state.config, setupReviewed: true },
+    revision: state.configRevision,
+  });
+  const draft = complete();
+  assert.equal((await prod({ action: "draft", draft })).status, 200);
+  assert.equal(
+    (await invoke()).data.drafts.some((d) => d.payload.id === draft.id),
+    false,
+  );
+  const prepare = {
+    action: "prepare",
+    draftId: draft.id,
+    draftRevision: 1,
+    configRevision: config.data.configRevision,
+  };
+  assert.equal((await prod(prepare)).data.code, "FISCAL_APPROVAL_REQUIRED");
+  await db.query(
+    `insert into nfse_private.production_approval
+      (issuer_cnpj,config_revision,layout,series,first_number,review_reference,valid_until,enabled)
+      values($1,$2,'nt004',42,20,'synthetic accounting review',now()+interval '1 day',true)`,
+    [issuer, prepare.configRevision],
+  );
+  const lockedConnection = (await prod({ action: "connection" }, locked)).data;
+  assert.equal(lockedConnection.connection.details.connected, true);
+  assert.equal(lockedConnection.productionEnabled, false);
+  assert.equal(
+    (await prod(prepare, locked)).data.code,
+    "FISCAL_APPROVAL_REQUIRED",
+  );
+  assert.equal(lockedConnection.emissions.length, 0);
+  const prepared = await prod(prepare);
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.data));
+  const emission = prepared.data.emissions[0];
+  assert.equal(emission.environment, 1);
+  assert.equal(emission.series, 42);
+  assert.equal(emission.number, "20");
+  const id = emission.id;
+  const send = { action: "send", id, confirmation: "ENVIAR PRODUCAO" };
+  assert.equal(
+    (await prod(send, locked)).data.code,
+    "FISCAL_APPROVAL_REQUIRED",
+  );
+  assert.equal(posts, 0);
+  assert.equal(
+    (await prod({ ...send, confirmation: "ENVIAR HOMOLOGACAO" })).data.code,
+    "CONFIRMATION_REQUIRED",
+  );
+  lookupStatus = 503;
+  assert.equal((await prod(send)).data.code, "LOOKUP_REQUIRED");
+  assert.equal(posts, 0);
+  lookupStatus = 404;
+  assert.equal((await prod(send)).data.emissions[0].status, "unknown");
+  assert.equal((await prod(send)).data.emissions[0].status, "unknown");
+  assert.equal(posts, 1);
+  const resume = await prod({
+    action: "resume",
+    id,
+    confirmation: "RETOMAR DPS",
+  });
+  assert.equal(resume.data.emissions[0].number, "20");
+  assert.equal(resume.data.emissions[0].status, "prepared");
+  assert.equal(posts, 1);
+  assert.equal(
+    (await prod({ action: "discard", id, confirmation: "DESCARTAR DPS" })).data
+      .code,
+    "CANNOT_DISCARD",
+  );
+  outcome = "rejected";
+  assert.equal((await prod(send)).data.emissions[0].status, "unknown");
+  lookupStatus = 503;
+  assert.equal(
+    (await prod({ action: "reconcile", id })).data.emissions[0].status,
+    "unknown",
+  );
+  lookupStatus = 404;
+  assert.equal(
+    (await prod({ action: "reconcile", id })).data.emissions[0].status,
+    "rejected",
+  );
+  assert.equal(posts, 2);
+  await db.query(
+    "delete from nfse_private.production_approval where issuer_cnpj=$1",
+    [issuer],
+  );
 });

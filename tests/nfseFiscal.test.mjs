@@ -81,6 +81,62 @@ test("DPS uses sandbox, API series, exact cents and omits ISS rate under integra
     /permitido/,
   );
 });
+test("both official production layouts accept a signed DPS and preserve the fiscal day", async () => {
+  const fixture = certificateFixture();
+  const p12 = forge.pkcs12.pkcs12FromAsn1(fixture.asn, testPassword);
+  const bag = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[
+    forge.pki.oids.pkcs8ShroudedKeyBag
+  ][0];
+  for (const layout of ["nt004", "nt009"]) {
+    const release = new URL(layout + "/", folder);
+    const { sha256 } = JSON.parse(
+      await readFile(new URL("source.json", release), "utf8"),
+    );
+    const productionSchemas = {};
+    for (const [name, hash] of Object.entries(sha256)) {
+      const bytes = await readFile(new URL(name, release));
+      assert.equal(createHash("sha256").update(bytes).digest("hex"), hash);
+      productionSchemas[name] = bytes.toString("utf8");
+    }
+    const fiscalXml = createXmlEngine(
+      { ...libxml, SignedXml },
+      productionSchemas,
+    );
+    try {
+      const xml = buildDps(
+        config,
+        draft,
+        42,
+        "100",
+        "2026-11-13T12:00:00Z",
+        undefined,
+        1,
+        layout,
+      );
+      assert.match(xml, /<dhEmi>2026-11-13T08:59:55-03:00<\/dhEmi>/);
+      assert.match(xml, /<tpAmb>1<\/tpAmb>/);
+      assert.doesNotMatch(xml, /SEM VALOR FISCAL/);
+      const midnight = buildDps(
+        config,
+        draft,
+        42,
+        "101",
+        "2026-11-13T03:00:02Z",
+        undefined,
+        1,
+        layout,
+      );
+      assert.match(midnight, /<dhEmi>2026-11-13T00:00:02-03:00<\/dhEmi>/);
+      fiscalXml.sign(
+        xml,
+        forge.pki.privateKeyToPem(bag.key),
+        forge.pki.certificateToPem(fixture.cert),
+      );
+    } finally {
+      fiscalXml.dispose();
+    }
+  }
+});
 test("XML signature validates against national XSD and uses explicit trusted certificate", () => {
   const fixture = certificateFixture();
   const p12 = forge.pkcs12.pkcs12FromAsn1(fixture.asn, testPassword);

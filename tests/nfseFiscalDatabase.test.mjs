@@ -24,6 +24,7 @@ before(async () => {
     "20261112160000_nfse_certificate_vault.sql",
     "20261113180000_nfse_homologation.sql",
     "20261113210000_nfse_retry_after_lookup.sql",
+    "20261201120000_nfse_production.sql",
   ])
     await db.exec(
       await readFile(

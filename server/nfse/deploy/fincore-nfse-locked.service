@@ -1,0 +1,24 @@
+[Unit]
+Description=FinCore NFS-e (producao com emissao bloqueada)
+Wants=network-online.target
+Requires=docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/fincore
+Environment=PATH=/opt/fincore-oci/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+EnvironmentFile=/etc/fincore-nfse/deploy.env
+RuntimeDirectory=fincore-nfse
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/bash /opt/fincore/server/nfse/deploy/fetch-oci-secret.sh
+ExecStart=/usr/bin/docker compose --project-name fincore-nfse --env-file /etc/fincore-nfse/deploy.env -f server/nfse/compose.yml -f server/nfse/compose.locked.yml up --detach --no-build --wait --force-recreate
+ExecStop=/usr/bin/docker compose --project-name fincore-nfse --env-file /etc/fincore-nfse/deploy.env -f server/nfse/compose.yml -f server/nfse/compose.locked.yml stop
+TimeoutStartSec=240
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

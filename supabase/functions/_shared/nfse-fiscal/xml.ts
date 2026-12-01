@@ -1,5 +1,7 @@
 import { FiscalError } from "./model.ts";
+let schemaSet = 0;
 export function createXmlEngine(deps: any, schemas: Record<string, string>) {
+  const schemaRoot = `/nfse-schemas-${++schemaSet}/`;
   const buffers = new Map<string, Uint8Array>();
   let sequence = 1;
   const open = new Map<number, { bytes: Uint8Array; offset: number }>();
@@ -15,7 +17,7 @@ export function createXmlEngine(deps: any, schemas: Record<string, string>) {
       ),
     );
   deps.xmlRegisterInputProvider({
-    match: () => true,
+    match: (name: string) => name.startsWith(schemaRoot),
     open: (name: string) => {
       const bytes = buffers.get(name.split(/[\\/]/).at(-1)!);
       if (!bytes) return undefined;
@@ -34,7 +36,7 @@ export function createXmlEngine(deps: any, schemas: Record<string, string>) {
     close: (id: number) => open.delete(id),
   });
   const schemaDoc = deps.XmlDocument.fromString(schemas["DPS_v1.01.xsd"], {
-    url: "/nfse/DPS_v1.01.xsd",
+    url: schemaRoot + "DPS_v1.01.xsd",
     option: 8388608 | 2048,
   });
   let validator: any;
@@ -95,7 +97,7 @@ export function createXmlEngine(deps: any, schemas: Record<string, string>) {
       } catch {
         throw new FiscalError(
           "NATIONAL_XML",
-          "O XML retornado não corresponde aos dados da DPS de homologação enviada. Consulte o resultado antes de continuar.",
+          "O XML retornado não corresponde aos dados da DPS enviada. Consulte o resultado antes de continuar.",
           502,
         );
       } finally {

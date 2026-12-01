@@ -8,6 +8,9 @@ import {
   isUuid,
   digits,
   todayInBrazil,
+  rate,
+  type FiscalEnvironment,
+  type DpsLayout,
 } from "./model.ts";
 import { openCertificate } from "../nfse-certificate/crypto.ts";
 import {
@@ -39,8 +42,16 @@ export type FiscalDependencies = {
   sign: (xml: string, key: string, cert: string) => string;
   verifyResult: (xml: string, record: any, key: string) => void;
   transmissionAvailable?: boolean;
+  environment?: FiscalEnvironment;
+  production?: { enabled: boolean; layout: DpsLayout };
 };
 export function createFiscalHandler(deps: FiscalDependencies) {
+  const environment = deps.environment ?? 2;
+  const production = environment === 1;
+  const layout = production ? deps.production?.layout : "nt009";
+  if (production && !layout) throw new Error("Production DPS layout required");
+  const scope = production ? { p_environment: environment } : {};
+  const prefix = production ? "PRODUCAO" : "HOMOLOGACAO";
   return async (request: Request) => {
     const origin = request.headers.get("origin") || "",
       allowed = deps.origins.includes(origin);
@@ -94,10 +105,25 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           403,
         );
       const params = { p_actor_id: actor.id, p_issuer_cnpj: ISSUER_CNPJ };
-      const load = async () => ({
-        ...(await deps.rpc("nfse_fiscal_load", params)),
-        transmissionAvailable: deps.transmissionAvailable !== false,
-      });
+      const load = async () => {
+        const { approvedLayout, ...state } = await deps.rpc(
+          "nfse_fiscal_load",
+          {
+            ...params,
+            ...scope,
+          },
+        );
+        return {
+          ...state,
+          productionEnabled: Boolean(
+            production &&
+              deps.production?.enabled &&
+              approvedLayout === layout &&
+              state.config?.setupReviewed === true,
+          ),
+          transmissionAvailable: deps.transmissionAvailable !== false,
+        };
+      };
       if (request.method === "GET") return reply(await load());
       if (!request.headers.get("content-type")?.startsWith("application/json"))
         throw new FiscalError(
@@ -116,10 +142,10 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           400,
         );
       }
-      if (body?.environment !== undefined && body.environment !== 2)
+      if ((body?.environment ?? 2) !== environment)
         throw new FiscalError(
-          "PRODUCTION_DISABLED",
-          "A emissão em produção está bloqueada.",
+          production ? "ENVIRONMENT_CHANGED" : "PRODUCTION_DISABLED",
+          "O ambiente fiscal não corresponde ao pedido. Atualize a tela antes de continuar.",
           403,
         );
       const action = body?.action;
@@ -137,7 +163,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
       )
         throw new FiscalError(
           "FORBIDDEN",
-          "Somente um usuário Master pode configurar e transmitir testes fiscais.",
+          "Somente um usuário Master pode configurar e transmitir documentos fiscais.",
           403,
         );
       const revision = (value: any) => {
@@ -177,6 +203,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
         const draft = cleanDraft(body.draft);
         await deps.rpc("nfse_fiscal_draft_save", {
           ...params,
+          ...scope,
           p_id: draft.id,
           p_payload: draft,
           p_expected_revision:
@@ -189,6 +216,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           throw new FiscalError("INVALID_ID", "Rascunho inválido.");
         await deps.rpc("nfse_fiscal_draft_remove", {
           ...params,
+          ...scope,
           p_id: body.id,
           p_expected_revision: revision(body.revision),
         });
@@ -221,8 +249,18 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           throw new FiscalError("INVALID_ID", "Registro fiscal inválido.");
         record = await deps.rpc("nfse_fiscal_record", {
           ...params,
+          ...scope,
           p_id: body.id,
         });
+        if (
+          record.environment !== environment &&
+          (production || record.environment != null)
+        )
+          throw new FiscalError(
+            "ENVIRONMENT_CHANGED",
+            "Registro fiscal de outro ambiente.",
+            409,
+          );
         if (
           action === "resume" &&
           (body.confirmation !== "RETOMAR DPS" || record.status !== "unknown")
@@ -234,7 +272,8 @@ export function createFiscalHandler(deps: FiscalDependencies) {
         if (action === "discard") {
           if (
             body.confirmation !== "DESCARTAR DPS" ||
-            record.status !== "prepared"
+            record.status !== "prepared" ||
+            (production && record.submission_attempted)
           )
             throw new FiscalError(
               "CANNOT_DISCARD",
@@ -259,12 +298,38 @@ export function createFiscalHandler(deps: FiscalDependencies) {
             );
           return reply({
             xml,
-            filename: `HOMOLOGACAO-${record.dps_id}.xml`,
-            environment: 2,
+            filename: `${prefix}-${record.dps_id}.xml`,
+            environment,
           });
         }
       }
       const workspace = await load();
+      if (
+        production &&
+        ["prepare", "send", "resume"].includes(action) &&
+        !workspace.productionEnabled
+      )
+        throw new FiscalError(
+          "FISCAL_APPROVAL_REQUIRED",
+          "A produção depende da confirmação do perfil fiscal, da série e do leiaute pelo responsável.",
+          403,
+        );
+      if (production && action === "pdf")
+        throw new FiscalError(
+          "PDF_UNAVAILABLE",
+          "Use o XML autorizado ou o espelho em PDF.",
+        );
+      if (
+        production &&
+        action === "reconcile" &&
+        record.status === "sending" &&
+        Date.parse(record.lease_until) > Date.now()
+      )
+        throw new FiscalError(
+          "SEND_IN_PROGRESS",
+          "O envio ainda está em andamento. Aguarde antes de consultar.",
+          409,
+        );
       let config = cleanConfig(workspace.config),
         draft: any;
       if (action === "prepare") {
@@ -285,6 +350,23 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           );
         draft = cleanDraft(saved.payload);
         const issues = draftIssues(config, draft);
+        if (production) {
+          const { settings } = config;
+          if (
+            digits(draft.serviceCode) !== digits(settings.serviceCode) ||
+            digits(draft.municipalServiceCode) !==
+              digits(settings.municipalServiceCode) ||
+            digits(draft.nbsCode) !== digits(settings.nbsCode) ||
+            draft.issWithheld !== settings.issWithheld ||
+            (draft.issRate.trim() &&
+              rate(draft.issRate) !== rate(settings.issRate)) ||
+            config.issuer.municipalityCode !==
+              settings.issIncidenceMunicipalityCode
+          )
+            issues.push(
+              "a operação deve corresponder aos códigos, retenção e município de incidência aprovados",
+            );
+        }
         if (!config.setupReviewed || issues.length)
           throw new FiscalError(
             "INCOMPLETE_DRAFT",
@@ -336,6 +418,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
         check = await deps.revocation(cert, chain, deps.rootsPem);
       } catch (error) {
         await deps.rpc("nfse_fiscal_check_save", {
+          ...scope,
           p_issuer_cnpj: ISSUER_CNPJ,
           p_fingerprint: certificate.metadata.fingerprint,
           p_result: {
@@ -364,6 +447,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
             ),
             config.issuer,
             draft?.serviceDate || todayInBrazil(),
+            environment,
           );
           const agreement = await transport.query(
             `/parametros_municipais/${config.issuer.municipalityCode}/convenio`,
@@ -374,7 +458,21 @@ export function createFiscalHandler(deps: FiscalDependencies) {
               "O ambiente nacional não confirmou o convênio do município. Verifique a habilitação do emissor.",
               503,
             );
-          eligible = nationalEligibility(agreement.data);
+          const municipalityUsesNationalEmitter = nationalEligibility(
+            agreement.data,
+          );
+          // CGSN 191/2026: ME/EPP of Simples use SEFIN for competences
+          // from 2026-11-01 even when the municipality uses its own emitter.
+          const simplesNationalRoute =
+            production &&
+            municipalityUsesNationalEmitter === false &&
+            config.issuer.taxRegime === "simples" &&
+            config.settings.simplesAssessment === "1" &&
+            (draft?.serviceDate || todayInBrazil()) >= "2026-11-01";
+          eligible =
+            municipalityUsesNationalEmitter === null
+              ? null
+              : municipalityUsesNationalEmitter || simplesNationalRoute;
           const national = digits(
               draft?.serviceCode || config.settings.serviceCode,
             ),
@@ -405,7 +503,9 @@ export function createFiscalHandler(deps: FiscalDependencies) {
             `/dps/DPS${config.issuer.municipalityCode}2${ISSUER_CNPJ}49999${"9".repeat(15)}`,
           );
           const emissionConnected =
-            connectionProbe.status === 200 || dpsNotFound(connectionProbe);
+            (connectionProbe.status === 200 &&
+              connectionProbe.data?.tipoAmbiente === environment) ||
+            dpsNotFound(connectionProbe, environment);
           if (!emissionConnected)
             throw new FiscalError(
               "NATIONAL_CONNECTION",
@@ -417,19 +517,22 @@ export function createFiscalHandler(deps: FiscalDependencies) {
             connected: true,
             emissionConnected: true,
             municipalityCode: config.issuer.municipalityCode,
+            simplesNationalRoute,
             serviceStatus: service.status,
             serviceValidated: service.status === 200,
             preparationAllowed:
               service.status === 200 ||
-              (missingRate && integralWithoutRetention),
-            warning: missingRate
-              ? "A consulta não confirmou parâmetros para este código de serviço. O preparo é permitido pelo perfil integral do Simples sem retenção, com pAliq omitida, mas isso não confirma a validade do código municipal. Confira o código antes do envio; ele será validado pelo emissor nacional."
-              : null,
+              (!production && missingRate && integralWithoutRetention),
+            warning:
+              missingRate && !production
+                ? "A consulta não confirmou parâmetros para este código de serviço. O preparo é permitido pelo perfil integral do Simples sem retenção, com pAliq omitida, mas isso não confirma a validade do código municipal. Confira o código antes do envio; ele será validado pelo emissor nacional."
+                : null,
             agreement: agreement.data,
             service: service.data,
           };
         } finally {
           await deps.rpc("nfse_fiscal_check_save", {
+            ...scope,
             p_issuer_cnpj: ISSUER_CNPJ,
             p_fingerprint: certificate.metadata.fingerprint,
             p_result: { ...check, eligible, connection },
@@ -443,6 +546,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           );
       } else
         await deps.rpc("nfse_fiscal_check_save", {
+          ...scope,
           p_issuer_cnpj: ISSUER_CNPJ,
           p_fingerprint: certificate.metadata.fingerprint,
           p_result: {
@@ -454,6 +558,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
       if (action === "prepare") {
         const started = await deps.rpc("nfse_fiscal_begin", {
           ...params,
+          ...(production ? { ...scope, p_layout: layout } : {}),
           p_draft_id: draft.id,
           p_draft_revision: body.draftRevision,
           p_config_revision: body.configRevision,
@@ -466,8 +571,10 @@ export function createFiscalHandler(deps: FiscalDependencies) {
               cleanDraft(record.snapshot.draft),
               record.series,
               String(record.dps_number),
-              record.created_at,
+              production ? new Date().toISOString() : record.created_at,
               issuerDecision,
+              environment,
+              layout,
             );
             const signed = deps.sign(xml, key, cert);
             await deps.rpc("nfse_fiscal_transition", {
@@ -518,7 +625,7 @@ export function createFiscalHandler(deps: FiscalDependencies) {
       const authorize = async (data: any, from: string) => {
         const accessKey = data?.chaveAcesso;
         if (
-          data?.tipoAmbiente !== 2 ||
+          data?.tipoAmbiente !== environment ||
           (data.idDps && data.idDps !== record.dps_id) ||
           typeof accessKey !== "string" ||
           !/^\d{50}$/.test(accessKey)
@@ -539,26 +646,67 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           errors: [],
         });
       };
-      if (action === "resume") {
+      if (action === "resume" || action === "reconcile") {
+        if (record.status === "authorized") return reply(await load());
+        if (
+          !["sending", "unknown"].includes(record.status) &&
+          !(
+            production &&
+            record.status === "prepared" &&
+            record.submission_attempted
+          )
+        )
+          throw new FiscalError(
+            "NOT_PENDING",
+            "Esta DPS não está aguardando consulta.",
+          );
         const result = await transport.query(`/dps/${record.dps_id}`);
         if (result.status === 200 && result.data?.chaveAcesso) {
           await authorize(result.data, record.status);
           return reply(await load());
         }
-        if (!dpsNotFound(result))
+        const absent = dpsNotFound(result, environment);
+        if (production && absent && record.rejection_pending) {
+          await transition(record.status, "rejected", {
+            confirmedAbsence: "E2404",
+          });
+          return reply(await load());
+        }
+        if (action === "resume" && !absent)
           throw new FiscalError(
             "LOOKUP_REQUIRED",
             "O governo ainda não confirmou a ausência desta DPS. Mantenha a consulta; nenhum reenvio foi liberado.",
             409,
           );
-        await deps.rpc("nfse_fiscal_resume", {
-          ...params,
-          p_id: record.id,
-          p_lease: record.lease,
-          p_checked_at: new Date().toISOString(),
-          p_http_status: 404,
-          p_national_code: "E2404",
-        });
+        if (action === "resume") {
+          await deps.rpc("nfse_fiscal_resume", {
+            ...params,
+            p_id: record.id,
+            p_lease: record.lease,
+            p_checked_at: new Date().toISOString(),
+            p_http_status: 404,
+            p_national_code: "E2404",
+          });
+        } else if (
+          (absent && record.status === "unknown") ||
+          record.status === "sending"
+        ) {
+          await transition(record.status, "unknown", {
+            errors: [
+              absent
+                ? {
+                    code: "E2404",
+                    message:
+                      "O Emissor Nacional confirmou a ausência da NFS-e. A mesma DPS pode ser liberada após confirmação.",
+                  }
+                : {
+                    code: "AWAITING_CONFIRMATION",
+                    message:
+                      "A autorização ainda não foi confirmada. Consulte novamente.",
+                  },
+            ],
+          });
+        }
         return reply(await load());
       }
       if (action === "pdf") {
@@ -576,43 +724,11 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           },
         });
       }
-      if (action === "reconcile") {
-        if (record.status === "authorized") return reply(await load());
-        if (!["sending", "unknown"].includes(record.status))
-          throw new FiscalError(
-            "NOT_PENDING",
-            "Este teste não está aguardando consulta.",
-          );
-        const result = await transport.query(`/dps/${record.dps_id}`);
-        if (result.status === 200 && result.data?.chaveAcesso)
-          await authorize(result.data, record.status);
-        else if (dpsNotFound(result))
-          await transition(record.status, "unknown", {
-            errors: [
-              {
-                code: "E2404",
-                message:
-                  "O emissor confirmou que não foi gerada NFS-e para esta DPS. É possível liberar uma nova tentativa com a mesma numeração, após confirmação.",
-              },
-            ],
-          });
-        else if (record.status === "sending")
-          await transition("sending", "unknown", {
-            errors: [
-              {
-                code: "AWAITING_CONFIRMATION",
-                message:
-                  "A autorização ainda não foi confirmada. Consulte novamente; o sistema não reenviará automaticamente.",
-              },
-            ],
-          });
-        return reply(await load());
-      }
       if (action === "send") {
-        if (body.confirmation !== "ENVIAR HOMOLOGACAO")
+        if (body.confirmation !== `ENVIAR ${prefix}`)
           throw new FiscalError(
             "CONFIRMATION_REQUIRED",
-            "Confirme o envio de teste.",
+            "Confirme o envio neste ambiente fiscal.",
           );
         if (record.status !== "prepared") return reply(await load());
         if (record.certificate_fingerprint !== certificate.metadata.fingerprint)
@@ -627,8 +743,28 @@ export function createFiscalHandler(deps: FiscalDependencies) {
           ),
           snapshotConfig.issuer,
           cleanDraft(record.snapshot.draft).serviceDate,
+          environment,
         );
         assertDpsIssuerRegistration(record.signed_xml, currentRegistration);
+        if (production) {
+          if (record.snapshot.layout !== layout)
+            throw new FiscalError(
+              "CONFLICT",
+              "O leiaute mudou. Descarte a DPS preparada e revise o rascunho.",
+              409,
+            );
+          const beforeSend = await transport.query(`/dps/${record.dps_id}`);
+          if (beforeSend.status === 200 && beforeSend.data?.chaveAcesso) {
+            await authorize(beforeSend.data, "prepared");
+            return reply(await load());
+          }
+          if (!dpsNotFound(beforeSend, environment))
+            throw new FiscalError(
+              "LOOKUP_REQUIRED",
+              "O Emissor Nacional não confirmou que o número está livre. Confira a série, a numeração e a situação da DPS antes do envio.",
+              409,
+            );
+        }
         // This transaction wins exactly once. A timeout after it must be reconciled.
         await transition("prepared", "sending");
         try {
@@ -638,14 +774,21 @@ export function createFiscalHandler(deps: FiscalDependencies) {
             await authorize(result.data, "sending");
           else if (
             result.status === 400 &&
+            (!production ||
+              [0, environment].includes(result.data?.tipoAmbiente)) &&
             errors.length &&
             !errors.some(
               (e) =>
                 e.code === "E0014" || /j[aá] existe|duplic/i.test(e.message),
             )
-          )
-            await transition("sending", "rejected", { errors });
-          else
+          ) {
+            if (production)
+              await transition("sending", "unknown", {
+                errors,
+                rejectionPending: true,
+              });
+            else await transition("sending", "rejected", { errors });
+          } else
             await transition("sending", "unknown", {
               errors: errors.length
                 ? errors

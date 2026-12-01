@@ -1,6 +1,7 @@
 import { supabase, supabasePublishableKey, supabaseUrl } from "./supabase";
 import type { NfseWorkspace, NfseDraft } from "./nfseDrafts";
 import { nfseFiscalError } from "./nfseFiscalErrors";
+export type NfseEnvironment = 1 | 2;
 export type NfseEmission = {
   id: string;
   draftId: string;
@@ -9,7 +10,8 @@ export type NfseEmission = {
   dpsId: string;
   number: string;
   series: number;
-  environment: 2;
+  environment: NfseEnvironment;
+  submissionAttempted?: boolean;
   accessKey: string | null;
   errors: { code: string; message: string }[];
   createdAt: string;
@@ -36,23 +38,31 @@ export type NfseFiscalState = {
         source: "cnc";
       };
       warning?: string;
+      simplesNationalRoute?: boolean;
     };
   };
   canConfigure: boolean;
   canIssue: boolean;
-  environment: 2;
-  productionEnabled: false;
+  environment: NfseEnvironment;
+  productionEnabled: boolean;
   transmissionAvailable?: boolean;
 };
 export type NfseFiscalService = {
   load: () => Promise<NfseFiscalState>;
-  execute: (data: Record<string, unknown>) => Promise<NfseFiscalState>;
+  execute: (
+    data: Record<string, unknown>,
+    environment?: NfseEnvironment,
+  ) => Promise<NfseFiscalState>;
   download: (
     id: string,
     format: "xml" | "pdf",
+    environment?: NfseEnvironment,
   ) => Promise<{ blob: Blob; filename: string }>;
 };
-async function request(data?: Record<string, unknown>) {
+async function request(
+  data?: Record<string, unknown>,
+  environment: NfseEnvironment = 2,
+) {
   const endpoint = new URL(
     import.meta.env.DEV
       ? "http://127.0.0.1:8789/nfse-fiscal"
@@ -88,7 +98,7 @@ async function request(data?: Record<string, unknown>) {
         Authorization: `Bearer ${session.access_token}`,
         ...(data ? { "Content-Type": "application/json" } : {}),
       },
-      ...(data ? { body: JSON.stringify({ ...data, environment: 2 }) } : {}),
+      ...(data ? { body: JSON.stringify({ ...data, environment }) } : {}),
     });
   } catch {
     throw new Error(
@@ -113,10 +123,14 @@ async function request(data?: Record<string, unknown>) {
 }
 function state(value: any): NfseFiscalState {
   if (
-    value?.environment !== 2 ||
-    value?.productionEnabled !== false ||
+    (value?.environment !== 2 && value?.environment !== 1) ||
+    typeof value?.productionEnabled !== "boolean" ||
+    (value.environment === 2 && value.productionEnabled) ||
     !Array.isArray(value.drafts) ||
     !Array.isArray(value.emissions) ||
+    !value.emissions.every(
+      (e: NfseEmission) => e.environment === value.environment,
+    ) ||
     !value.config ||
     !Number.isSafeInteger(value.configRevision)
   )
@@ -127,15 +141,23 @@ function state(value: any): NfseFiscalState {
 }
 export const remoteNfseFiscalService: NfseFiscalService = {
   load: async () => state(await request()),
-  execute: async (data) => state(await request(data)),
-  download: async (id, format) => {
-    const result = await request({ action: format, id });
+  execute: async (data, environment) => state(await request(data, environment)),
+  download: async (id, format, environment = 2) => {
+    const result = await request({ action: format, id }, environment);
     if (format === "pdf" && result instanceof Response)
       return { blob: await result.blob(), filename: `HOMOLOGACAO-${id}.pdf` };
-    if (format === "xml" && typeof result?.xml === "string")
+    if (
+      format === "xml" &&
+      result?.environment === environment &&
+      typeof result?.xml === "string"
+    )
       return {
         blob: new Blob([result.xml], { type: "application/xml;charset=utf-8" }),
-        filename: `HOMOLOGACAO-${id}.xml`,
+        filename:
+          typeof result.filename === "string" &&
+          /^(?:PRODUCAO|HOMOLOGACAO)-DPS\d{42}\.xml$/.test(result.filename)
+            ? result.filename
+            : `${environment === 1 ? "PRODUCAO" : "HOMOLOGACAO"}-${id}.xml`,
       };
     throw new Error("O documento ainda não está disponível.");
   },

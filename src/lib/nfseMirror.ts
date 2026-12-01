@@ -1,7 +1,11 @@
 export const nfseMirrorNotice =
   "SEM VALIDADE FISCAL. Espelho gerado pelo FinCore para conferência; não substitui o DANFSe oficial.";
 const namespace = "http://www.sped.fazenda.gov.br/nfse";
-type ExpectedDocument = { accessKey: string; dpsId: string };
+type ExpectedDocument = {
+  accessKey: string;
+  dpsId: string;
+  environment?: 1 | 2;
+};
 type ParseXml = (xml: string) => Document;
 export function readNfseMirror(
   xml: string,
@@ -11,7 +15,7 @@ export function readNfseMirror(
 ) {
   const invalid = () =>
     new Error(
-      "O XML não corresponde à NFS-e autorizada em homologação. O espelho não foi gerado.",
+      "O XML não corresponde à NFS-e autorizada neste ambiente. O espelho não foi gerado.",
     );
   if (
     xml.length > 2 * 1024 * 1024 ||
@@ -56,7 +60,7 @@ export function readNfseMirror(
   if (
     info?.getAttribute("Id") !== "NFS" + expected.accessKey ||
     dps?.getAttribute("Id") !== expected.dpsId ||
-    text(dps, "tpAmb") !== "2" ||
+    text(dps, "tpAmb") !== String(expected.environment ?? 2) ||
     text(info, "emit", "CNPJ") !== "60371448000143" ||
     text(dps, "prest", "CNPJ") !== "60371448000143"
   )
@@ -79,6 +83,7 @@ export function readNfseMirror(
   const customer = node(dps, "toma"),
     municipal = node(dps, "valores", "trib", "tribMun");
   return {
+    environment: expected.environment ?? 2,
     notice: nfseMirrorNotice,
     accessKey: expected.accessKey,
     dpsId: expected.dpsId,
@@ -184,7 +189,13 @@ export async function createNfseMirrorPdf(mirror: NfseMirror): Promise<Blob> {
     didDrawPage: () => {
       doc.setTextColor(25, 47, 80);
       doc.setFontSize(16);
-      doc.text("Espelho da NFS-e - Homologação", 14, 17);
+      doc.text(
+        mirror.environment === 1
+          ? "Espelho da NFS-e"
+          : "Espelho da NFS-e - Homologação",
+        14,
+        17,
+      );
       doc.setFontSize(8);
       doc.setTextColor(170, 45, 45);
       doc.text(doc.splitTextToSize(nfseMirrorNotice, 182), 14, 24);
@@ -201,7 +212,10 @@ export async function createNfseMirrorPdf(mirror: NfseMirror): Promise<Blob> {
     );
   }
   doc.setProperties({
-    title: "Espelho de conferência - NFS-e de homologação",
+    title:
+      mirror.environment === 1
+        ? "Espelho de conferência - NFS-e"
+        : "Espelho de conferência - NFS-e de homologação",
     subject: nfseMirrorNotice,
     creator: "FinCore",
   });

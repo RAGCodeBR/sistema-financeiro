@@ -168,6 +168,7 @@ export default function Nfse({
   const customerLookup = useNfseCustomerLookup(draft, setDraft);
   const [deleting, setDeleting] = useState<NfseDraft | null>(null);
   const [cloud, setCloud] = useState<NfseFiscalState | null>(null);
+  const production = cloud?.environment === 1;
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importSelection, setImportSelection] = useState<string[]>([]);
@@ -289,11 +290,14 @@ export default function Nfse({
         const { drafts: oldDrafts, version: __, ...oldConfig } = workspace;
         let state: NfseFiscalState;
         if (JSON.stringify(config) !== JSON.stringify(oldConfig))
-          state = await fiscalService.execute({
-            action: "config",
-            config,
-            revision: cloud.configRevision,
-          });
+          state = await fiscalService.execute(
+            {
+              action: "config",
+              config,
+              revision: cloud.configRevision,
+            },
+            cloud.environment,
+          );
         else {
           const removed = oldDrafts.find(
             (d) => !nextDrafts.some((n) => n.id === d.id),
@@ -304,20 +308,26 @@ export default function Nfse({
               JSON.stringify(oldDrafts.find((n) => n.id === d.id)),
           );
           if (removed)
-            state = await fiscalService.execute({
-              action: "remove",
-              id: removed.id,
-              revision: cloud.drafts.find((d) => d.payload.id === removed.id)
-                ?.revision,
-            });
+            state = await fiscalService.execute(
+              {
+                action: "remove",
+                id: removed.id,
+                revision: cloud.drafts.find((d) => d.payload.id === removed.id)
+                  ?.revision,
+              },
+              cloud.environment,
+            );
           else if (changed)
-            state = await fiscalService.execute({
-              action: "draft",
-              draft: changed,
-              revision:
-                cloud.drafts.find((d) => d.payload.id === changed.id)
-                  ?.revision ?? null,
-            });
+            state = await fiscalService.execute(
+              {
+                action: "draft",
+                draft: changed,
+                revision:
+                  cloud.drafts.find((d) => d.payload.id === changed.id)
+                    ?.revision ?? null,
+              },
+              cloud.environment,
+            );
           else return true;
         }
         acceptCloud(state);
@@ -513,7 +523,7 @@ export default function Nfse({
   if (fiscalService && !cloud)
     return (
       <section className="nfse">
-        <h2>NFS-e · homologação</h2>
+        <h2>NFS-e</h2>
         <p role="status">
           {busy
             ? "Carregando dados seguros do servidor…"
@@ -555,13 +565,24 @@ export default function Nfse({
           </p>
         </div>
         <span className="nf-stage">
-          <span /> {fiscalService ? "Homologação" : "Em preparação"}
+          <span />{" "}
+          {production
+            ? "Produção"
+            : fiscalService
+              ? "Homologação"
+              : "Em preparação"}
         </span>
       </div>
       <div className="nf-local-note">
         <LockKeyhole />
         <p>
-          {fiscalService ? (
+          {production ? (
+            <>
+              <strong>Ambiente de produção.</strong> Rascunhos e histórico ficam
+              no servidor. A emissão usa o A1 por conexão direta com o Emissor
+              Nacional.
+            </>
+          ) : fiscalService ? (
             <>
               <strong>Ambiente de homologação.</strong> Rascunhos e histórico
               ficam no servidor. Os testes usam o A1 por conexão segura. A
@@ -578,96 +599,98 @@ export default function Nfse({
       </div>
       {fiscalService && cloud && (
         <>
-          {load.workspace.drafts.some(
-            (d) => !cloud.drafts.some((c) => c.payload.id === d.id),
-          ) && (
-            <div className="nf-alert">
-              <div>
-                <b>Há rascunhos antigos neste navegador.</b>
-                <p>
-                  Revise e selecione quais deseja copiar para o servidor. A
-                  cópia local será preservada.
-                </p>
-                <button
-                  className="nf-button"
-                  disabled={busy}
-                  onClick={() => setImporting(!importing)}
-                >
-                  Revisar rascunhos locais
-                </button>
-                {importing && (
-                  <div>
-                    {load.workspace.drafts
-                      .filter(
-                        (d) => !cloud.drafts.some((c) => c.payload.id === d.id),
-                      )
-                      .map((d) => (
-                        <label className="nf-import-row" key={d.id}>
-                          <input
-                            type="checkbox"
-                            checked={importSelection.includes(d.id)}
-                            onChange={(e) =>
-                              setImportSelection((old) =>
-                                e.target.checked
-                                  ? [...old, d.id]
-                                  : old.filter((id) => id !== d.id),
-                              )
-                            }
-                          />
-                          <span>
-                            {d.customerName} ·{" "}
-                            {d.customerDocument || "Documento pendente"} ·{" "}
-                            {d.amount || "Valor pendente"}
-                          </span>
-                        </label>
-                      ))}
-                    <button
-                      className="nf-button"
-                      disabled={busy || !importSelection.length}
-                      onClick={async () => {
-                        setBusy(true);
-                        try {
-                          for (const id of importSelection) {
-                            const item = load.workspace.drafts.find(
-                              (d) => d.id === id,
-                            );
-                            if (item)
-                              acceptCloud(
-                                await fiscalService.execute({
-                                  action: "draft",
-                                  draft: item,
-                                  revision: null,
-                                }),
-                              );
-                          }
-                          setImportSelection([]);
-                          setImporting(false);
-                          setNotice(
-                            "Rascunhos selecionados copiados. Complete e revise os dados antes de preparar a DPS.",
-                          );
-                        } catch (e) {
-                          setError(
-                            e instanceof Error
-                              ? e.message
-                              : "A cópia não foi concluída.",
-                          );
+          {!production &&
+            load.workspace.drafts.some(
+              (d) => !cloud.drafts.some((c) => c.payload.id === d.id),
+            ) && (
+              <div className="nf-alert">
+                <div>
+                  <b>Há rascunhos antigos neste navegador.</b>
+                  <p>
+                    Revise e selecione quais deseja copiar para o servidor. A
+                    cópia local será preservada.
+                  </p>
+                  <button
+                    className="nf-button"
+                    disabled={busy}
+                    onClick={() => setImporting(!importing)}
+                  >
+                    Revisar rascunhos locais
+                  </button>
+                  {importing && (
+                    <div>
+                      {load.workspace.drafts
+                        .filter(
+                          (d) =>
+                            !cloud.drafts.some((c) => c.payload.id === d.id),
+                        )
+                        .map((d) => (
+                          <label className="nf-import-row" key={d.id}>
+                            <input
+                              type="checkbox"
+                              checked={importSelection.includes(d.id)}
+                              onChange={(e) =>
+                                setImportSelection((old) =>
+                                  e.target.checked
+                                    ? [...old, d.id]
+                                    : old.filter((id) => id !== d.id),
+                                )
+                              }
+                            />
+                            <span>
+                              {d.customerName} ·{" "}
+                              {d.customerDocument || "Documento pendente"} ·{" "}
+                              {d.amount || "Valor pendente"}
+                            </span>
+                          </label>
+                        ))}
+                      <button
+                        className="nf-button"
+                        disabled={busy || !importSelection.length}
+                        onClick={async () => {
+                          setBusy(true);
                           try {
-                            acceptCloud(await fiscalService.load());
-                          } catch {
-                            /* retain local backup */
+                            for (const id of importSelection) {
+                              const item = load.workspace.drafts.find(
+                                (d) => d.id === id,
+                              );
+                              if (item)
+                                acceptCloud(
+                                  await fiscalService.execute({
+                                    action: "draft",
+                                    draft: item,
+                                    revision: null,
+                                  }),
+                                );
+                            }
+                            setImportSelection([]);
+                            setImporting(false);
+                            setNotice(
+                              "Rascunhos selecionados copiados. Complete e revise os dados antes de preparar a DPS.",
+                            );
+                          } catch (e) {
+                            setError(
+                              e instanceof Error
+                                ? e.message
+                                : "A cópia não foi concluída.",
+                            );
+                            try {
+                              acceptCloud(await fiscalService.load());
+                            } catch {
+                              /* retain local backup */
+                            }
+                          } finally {
+                            setBusy(false);
                           }
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      Copiar selecionados para o servidor
-                    </button>
-                  </div>
-                )}
+                        }}
+                      >
+                        Copiar selecionados para o servidor
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
           <NfseHomologation
             service={fiscalService}
             state={cloud}
@@ -1156,23 +1179,29 @@ export default function Nfse({
                 </div>
                 {fiscalIssues.length === 0 && (
                   <p className="nf-fiscal-ready">
-                    {fiscalService
-                      ? "Configuração fiscal preparada para revisar notas em homologação. A emissão em produção permanece bloqueada."
-                      : "Configuração fiscal preparada para revisão. O envio ao governo permanece desabilitado."}
+                    {production
+                      ? "Cadastro preparado para revisão fiscal. Alterações exigem nova aprovação para emitir."
+                      : fiscalService
+                        ? "Configuração fiscal preparada para revisar notas em homologação. A emissão em produção permanece bloqueada."
+                        : "Configuração fiscal preparada para revisão. O envio ao governo permanece desabilitado."}
                   </p>
                 )}
               </Panel>
               <Panel
                 icon={<AlertCircle />}
                 title={
-                  fiscalService
-                    ? "Antes de testar a emissão"
-                    : "O que falta para emitir"
+                  production
+                    ? "Antes de emitir em produção"
+                    : fiscalService
+                      ? "Antes de testar a emissão"
+                      : "O que falta para emitir"
                 }
                 subtitle={
-                  fiscalService
-                    ? "Salve a configuração e use o painel de homologação."
-                    : "Salvar o rascunho não habilita a emissão de notas."
+                  production
+                    ? "Confirme os parâmetros com o contador e confira a conexão com o Emissor Nacional."
+                    : fiscalService
+                      ? "Salve a configuração e use o painel de homologação."
+                      : "Salvar o rascunho não habilita a emissão de notas."
                 }
               >
                 <ul className="nf-pending">
@@ -1195,9 +1224,11 @@ export default function Nfse({
               <div className="nf-alert">
                 <Info />
                 <span>
-                  {fiscalService
-                    ? "Após salvar, prepare um rascunho com os dados completos do cliente. A preparação da DPS e o envio de teste são ações separadas, com revisão e confirmação."
-                    : "Após salvar, você poderá preparar rascunhos para seus clientes. Eles não têm número fiscal, não são enviados à prefeitura e não geram receitas no financeiro."}
+                  {production
+                    ? "Salve um rascunho, prepare a DPS e revise os dados antes de confirmar a emissão."
+                    : fiscalService
+                      ? "Após salvar, prepare um rascunho com os dados completos do cliente. A preparação da DPS e o envio de teste são ações separadas, com revisão e confirmação."
+                      : "Após salvar, você poderá preparar rascunhos para seus clientes. Eles não têm número fiscal, não são enviados à prefeitura e não geram receitas no financeiro."}
                 </span>
               </div>
             </>
@@ -1310,9 +1341,11 @@ export default function Nfse({
           <div className="nf-alert nf-warning">
             <AlertCircle />
             <span>
-              {fiscalService
-                ? "Para testar, revise o cadastro do emissor, salve uma nota e use o painel de homologação."
-                : "Para emitir NFS-e, conclua o cadastro fiscal e conecte o certificado digital A1."}{" "}
+              {production
+                ? "Cadastre o emissor e confirme os parâmetros fiscais antes de preparar a nota real."
+                : fiscalService
+                  ? "Para testar, revise o cadastro do emissor, salve uma nota e use o painel de homologação."
+                  : "Para emitir NFS-e, conclua o cadastro fiscal e conecte o certificado digital A1."}{" "}
               <button onClick={() => openSetup()}>Configurar emissão</button>
             </span>
           </div>
@@ -1383,9 +1416,11 @@ export default function Nfse({
                     <span className="nf-count">{workspace.drafts.length}</span>
                   </h3>
                   <p>
-                    {fiscalService
-                      ? "Rascunhos no servidor. Consulte os testes e seus retornos no painel de homologação."
-                      : "Rascunhos locais. Nenhuma NFS-e foi emitida."}
+                    {production
+                      ? "Rascunhos de produção. Consulte as autorizações e os retornos no painel de emissão."
+                      : fiscalService
+                        ? "Rascunhos no servidor. Consulte os testes e seus retornos no painel de homologação."
+                        : "Rascunhos locais. Nenhuma NFS-e foi emitida."}
                   </p>
                 </div>
                 <label className="nf-search">
@@ -1442,7 +1477,9 @@ export default function Nfse({
                           <span className="nf-tag nf-tag-amber">
                             {cloud?.emissions.find((e) => e.draftId === item.id)
                               ?.status === "authorized"
-                              ? "Autorizada em homologação"
+                              ? production
+                                ? "NFS-e autorizada"
+                                : "Autorizada em homologação"
                               : cloud?.emissions.find(
                                     (e) => e.draftId === item.id,
                                   )?.status === "prepared"
@@ -1583,9 +1620,11 @@ export default function Nfse({
                   <div className="nf-alert">
                     <Info />
                     <span>
-                      {fiscalService
-                        ? "Salve os dados e prepare a DPS no painel de homologação. Campos incompletos serão apontados antes do preparo."
-                        : "Este é um rascunho local. A emissão fiscal ainda não está disponível."}
+                      {production
+                        ? "Salve o rascunho e prepare a DPS no painel de emissão."
+                        : fiscalService
+                          ? "Salve os dados e prepare a DPS no painel de homologação. Campos incompletos serão apontados antes do preparo."
+                          : "Este é um rascunho local. A emissão fiscal ainda não está disponível."}
                     </span>
                   </div>
                   {error && (
@@ -1776,6 +1815,7 @@ export default function Nfse({
                           aplicável, deixe esse campo vazio nesta nota. O código
                           padrão do emissor será preservado.
                           {fiscalService &&
+                            !production &&
                             " Novos rascunhos de homologação começam sem complemento municipal; preencha somente quando aplicável ao ambiente de testes."}
                         </p>
                         <Field label="ISS retido nesta nota">
@@ -1869,15 +1909,12 @@ export default function Nfse({
                   >
                     Cancelar
                   </button>
-                  <button
-                    type="button"
-                    className="nf-button"
-                    disabled
-                    title="Disponível após a integração fiscal"
-                  >
-                    <LockKeyhole />{" "}
-                    {fiscalService ? "Produção bloqueada" : "Emitir NFS-e"}
-                  </button>
+                  {!production && (
+                    <button type="button" className="nf-button" disabled>
+                      <LockKeyhole />{" "}
+                      {fiscalService ? "Produção bloqueada" : "Emitir NFS-e"}
+                    </button>
+                  )}
                   <button
                     className="nf-button nf-primary"
                     type="submit"
@@ -1936,9 +1973,11 @@ export default function Nfse({
                 <div className="nf-modal-body">
                   <p>
                     O módulo atende um único emissor e vários clientes.{" "}
-                    {fiscalService
-                      ? "Os testes usam o ambiente nacional de homologação."
-                      : "A emissão fiscal está em preparação."}
+                    {production
+                      ? "A emissão usa a conexão direta com o Emissor Nacional."
+                      : fiscalService
+                        ? "Os testes usam o ambiente nacional de homologação."
+                        : "A emissão fiscal está em preparação."}
                   </p>
                   <ol className="nf-info-steps">
                     <li>
@@ -1962,9 +2001,11 @@ export default function Nfse({
                   <div className="nf-alert">
                     <Info />
                     <span>
-                      {fiscalService
-                        ? "Configuração, rascunhos e histórico são salvos no servidor. Prepare a DPS, confira o XML e confirme o envio de teste. Em resposta incerta, consulte o resultado. A emissão em produção e o cancelamento fiscal permanecem indisponíveis."
-                        : "No momento, apenas configurações e rascunhos são salvos neste navegador. PDF, XML, envio e cancelamento fiscal dependem da integração."}
+                      {production
+                        ? "Após revisar os dados fiscais, prepare a DPS, confira o XML e confirme a emissão. Em resposta incerta, consulte a DPS."
+                        : fiscalService
+                          ? "Configuração, rascunhos e histórico são salvos no servidor. Prepare a DPS, confira o XML e confirme o envio de teste. Em resposta incerta, consulte o resultado. A emissão em produção e o cancelamento fiscal permanecem indisponíveis."
+                          : "No momento, apenas configurações e rascunhos são salvos neste navegador. PDF, XML, envio e cancelamento fiscal dependem da integração."}
                     </span>
                   </div>
                 </div>

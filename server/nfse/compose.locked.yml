@@ -1,0 +1,6 @@
+# First cloud deployment. These literal values override the VM's environment.
+services:
+  fiscal:
+    environment:
+      NFSE_ENVIRONMENT: "1"
+      NFSE_ENABLE_PRODUCTION: "0"

@@ -1,4 +1,9 @@
-import { FiscalError, ISSUER_CNPJ, digits } from "./model.ts";
+import {
+  FiscalError,
+  ISSUER_CNPJ,
+  digits,
+  type FiscalEnvironment,
+} from "./model.ts";
 
 export type IssuerRegistrationDecision = {
   municipalRegistration: string | null;
@@ -13,8 +18,10 @@ export function resolveIssuerRegistration(
   result: { status: number; data: any },
   issuer: Record<string, string | boolean>,
   competence: string,
+  environment: FiscalEnvironment = 2,
 ): IssuerRegistrationDecision {
   const data = result?.data;
+  const expectedEnvironment = environment === 1 ? "PRODUCAO" : "HOMOLOGACAO";
   const decision = (
     municipalRegistration: string | null,
   ): IssuerRegistrationDecision => ({
@@ -27,13 +34,13 @@ export function resolveIssuerRegistration(
     digits(issuer.document) !== ISSUER_CNPJ ||
     !/^\d{7}$/.test(String(issuer.municipalityCode)) ||
     !/^\d{4}-\d{2}-\d{2}$/.test(competence) ||
-    data?.TipoAmbiente !== "HOMOLOGACAO" ||
+    data?.TipoAmbiente !== expectedEnvironment ||
     !Array.isArray(data?.Erros) ||
     data.Erros.length
   )
     throw new FiscalError(
       "CNC_UNCONFIRMED",
-      "O CNC não confirmou o cadastro do emissor no ambiente de testes. Nenhuma DPS foi preparada ou enviada.",
+      "O CNC não confirmou o cadastro do emissor neste ambiente. Nenhuma DPS foi preparada ou enviada.",
       503,
     );
 
@@ -54,7 +61,7 @@ export function resolveIssuerRegistration(
     rows.some(
       (row: any) =>
         row?.OrigemDados !== "CNC" ||
-        row.TipoAmbiente !== "HOMOLOGACAO" ||
+        row.TipoAmbiente !== expectedEnvironment ||
         String(row.CodigoMunicipio) !== String(issuer.municipalityCode) ||
         row.InfCad?.Inscricao !== ISSUER_CNPJ ||
         row.InfCad?.TpInscricao !== "CNPJ",

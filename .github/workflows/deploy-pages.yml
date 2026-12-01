@@ -25,6 +25,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --experimental-strip-types --test tests/*.test.mjs
+      - name: Verify first fiscal deployment holds the production lock
+        env:
+          FISCAL_HOST: fiscal.example.test
+          NFSE_ENVIRONMENT: "2"
+          NFSE_ENABLE_PRODUCTION: "1"
+          NFSE_PRODUCTION_LAYOUT: nt004
+        run: |
+          bash -n server/nfse/deploy/fetch-oci-secret.sh
+          docker compose -f server/nfse/compose.yml -f server/nfse/compose.locked.yml config --format json |
+            jq -e '.services.fiscal.environment | .NFSE_ENVIRONMENT == "1" and .NFSE_ENABLE_PRODUCTION == "0"'
       - name: Validate fiscal service container
         run: docker build -f server/nfse/Dockerfile -t fincore-nfse:check .
       - run: npm run build

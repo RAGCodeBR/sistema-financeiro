@@ -1,0 +1,12 @@
+{$FISCAL_HOST} {
+	@fiscal path /health /nfse-fiscal
+	handle @fiscal {
+		request_body {
+			max_size 100KB
+		}
+		reverse_proxy fiscal:8789
+	}
+	handle {
+		respond 404
+	}
+}

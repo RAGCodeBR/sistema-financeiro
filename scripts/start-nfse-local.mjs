@@ -63,6 +63,8 @@ try {
         SUPABASE_URL: "https://tzpoveyjetfobzeeybqu.supabase.co",
         SUPABASE_SERVICE_ROLE_KEY: service,
         NFSE_NODE_HOST: "127.0.0.1",
+        NFSE_ENVIRONMENT: "2",
+        NFSE_ENABLE_PRODUCTION: "0",
         NFSE_NODE_PORT: "8789",
         PORT: "8789",
       },

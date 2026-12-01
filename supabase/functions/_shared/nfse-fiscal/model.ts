@@ -73,6 +73,8 @@ export const draftFields = [
   "federalRetention",
 ];
 export type FiscalDraft = Record<string, string>;
+export type FiscalEnvironment = 1 | 2;
+export type DpsLayout = "nt004" | "nt009";
 export type FiscalConfig = {
   issuer: Record<string, string | boolean>;
   settings: Record<string, string>;
@@ -346,6 +348,8 @@ export function buildDps(
   number: string,
   emittedAt: string,
   issuerDecision?: IssuerRegistrationDecision,
+  environment: FiscalEnvironment = 2,
+  layout: DpsLayout = "nt009",
 ): string {
   const now = new Date(emittedAt),
     issues = draftIssues(config, draft, now);
@@ -373,20 +377,35 @@ export function buildDps(
   const address = `<end><endNac>${tag("cMun", draft.customerMunicipalityCode)}${tag("CEP", digits(draft.customerPostalCode))}</endNac>${tag("xLgr", draft.customerStreet)}${tag("nro", draft.customerNumber)}${draft.customerComplement ? tag("xCpl", draft.customerComplement) : ""}${tag("xBairro", draft.customerDistrict)}</end>`;
   const customerDocument = digits(draft.customerDocument);
   const amount = cents(draft.amount);
+  // Allow a small clock margin without moving dhEmi to another fiscal day.
+  const earlier = new Date(now.getTime() - 5000);
+  const emissionTime =
+    environment === 1 && todayInBrazil(earlier) === todayInBrazil(now)
+      ? earlier
+      : now;
+  const nbs = tag("cNBS", digits(draft.nbsCode));
+  const description = tag(
+    "xDescServ",
+    environment === 1
+      ? draft.description
+      : `TESTE DE HOMOLOGACAO - SEM VALOR FISCAL. ${draft.description}`,
+  );
   return (
     `<?xml version="1.0" encoding="UTF-8"?><DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infDPS Id="${id}">` +
-    tag("tpAmb", "2") +
-    tag("dhEmi", dpsEmissionDateTime(now)) +
+    tag("tpAmb", environment) +
+    tag("dhEmi", dpsEmissionDateTime(emissionTime)) +
     tag("verAplic", "FinCore-1.0") +
     tag("serie", String(series).padStart(5, "0")) +
     tag("nDPS", number) +
     tag("dCompet", draft.serviceDate) +
     tag("tpEmit", "1") +
-    tag("finNFSe", "0") +
+    (layout === "nt009" ? tag("finNFSe", "0") : "") +
     tag("cLocEmi", issuer.municipalityCode) +
     `<prest>${tag("CNPJ", ISSUER_CNPJ)}${registration === null ? "" : tag("IM", registration)}<regTrib>${tag("opSimpNac", "3")}${tag("regApTribSN", "1")}${tag("regEspTrib", "0")}</regTrib></prest>` +
     `<toma>${tag(customerDocument.length === 14 ? "CNPJ" : "CPF", customerDocument)}${tag("xNome", draft.customerName)}${address}${draft.customerEmail ? tag("email", draft.customerEmail) : ""}</toma>` +
-    `<serv><locPrest>${tag("cLocPrestacao", draft.serviceMunicipalityCode)}</locPrest><cServ>${tag("cTribNac", digits(draft.serviceCode))}${draft.municipalServiceCode ? tag("cTribMun", digits(draft.municipalServiceCode)) : ""}${tag("cNBS", digits(draft.nbsCode))}${tag("xDescServ", `TESTE DE HOMOLOGACAO - SEM VALOR FISCAL. ${draft.description}`)}</cServ></serv>` +
+    // This production workflow is limited to the tomador as final recipient.
+    (environment === 1 && layout === "nt009" ? tag("indDest", "0") : "") +
+    `<serv><locPrest>${tag("cLocPrestacao", draft.serviceMunicipalityCode)}</locPrest><cServ>${tag("cTribNac", digits(draft.serviceCode))}${draft.municipalServiceCode ? tag("cTribMun", digits(draft.municipalServiceCode)) : ""}${layout === "nt004" ? description + nbs : nbs + description}</cServ></serv>` +
     `<valores><vServPrest>${tag("vServ", `${Math.floor(amount / 100)}.${String(amount % 100).padStart(2, "0")}`)}</vServPrest><trib><tribMun>${tag("tribISSQN", "1")}${tag("tpRetISSQN", draft.issWithheld === "nao" ? "1" : "2")}${draft.issWithheld === "sim" ? tag("pAliq", rate(draft.issRate)) : ""}</tribMun><totTrib>${tag("pTotTribSN", rate(settings.simplesRate))}</totTrib></trib></valores></infDPS></DPS>`
   );
 }
