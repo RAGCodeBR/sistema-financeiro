@@ -1,19 +1,20 @@
 services:
   - type: web
     name: fincore-nfse
-    runtime: docker
+    runtime: node
     plan: free
     branch: main
     autoDeployTrigger: "off"
-    dockerfilePath: ./server/nfse/Dockerfile
-    dockerContext: .
-    dockerCommand: node --experimental-strip-types server/nfse/locked.ts
+    buildCommand: npm ci --omit=dev --ignore-scripts
+    startCommand: node --experimental-strip-types server/nfse/locked.ts
     healthCheckPath: /health
     envVars:
       - key: SUPABASE_URL
         value: https://tzpoveyjetfobzeeybqu.supabase.co
       - key: NFSE_ALLOWED_ORIGINS
         value: https://ragcodebr.github.io
+      - key: NFSE_NODE_HOST
+        value: 0.0.0.0
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
       - key: NFSE_CERTIFICATE_KEYS

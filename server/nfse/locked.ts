@@ -5,3 +5,5 @@ process.env.NFSE_ENABLE_PRODUCTION = "0";
 process.env.NFSE_PRODUCTION_LAYOUT = "nt004";
 
 await import("./index.ts");
+
+export {};

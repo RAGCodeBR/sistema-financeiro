@@ -10,9 +10,12 @@ import { SignedXml } from "xml-crypto";
 import { createFiscalHandler } from "../../supabase/functions/_shared/nfse-fiscal/handler.ts";
 import {
   FiscalError,
+  ISSUER_CNPJ,
   type FiscalEnvironment,
   type DpsLayout,
 } from "../../supabase/functions/_shared/nfse-fiscal/model.ts";
+import { openCertificate } from "../../supabase/functions/_shared/nfse-certificate/crypto.ts";
+import { dpsNotFound } from "../../supabase/functions/_shared/nfse-fiscal/transport.ts";
 import { createRevocationChecker } from "../../supabase/functions/_shared/nfse-fiscal/revocation.ts";
 import { createXmlEngine } from "../../supabase/functions/_shared/nfse-fiscal/xml.ts";
 import { nodeNationalTransport } from "./https.ts";
@@ -73,6 +76,21 @@ for (const name of [
     "utf8",
   );
 const xml = createXmlEngine({ ...libxml, SignedXml }, schemas);
+const keys = JSON.parse(env.NFSE_CERTIFICATE_KEYS!);
+const rootsPem = Buffer.from(env.NFSE_ICP_ROOTS_PEM_B64!, "base64").toString(
+  "utf8",
+);
+const revocation = createRevocationChecker({
+  forge,
+  PKI,
+  ASN1,
+  fetcher: fetch,
+  allowedHosts: (env.NFSE_CRL_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+});
+const nationalTransport = nodeNationalTransport(undefined, environment);
 const handler = createFiscalHandler({
   environment,
   production:
@@ -86,8 +104,8 @@ const handler = createFiscalHandler({
     .NFSE_ALLOWED_ORIGINS!.split(",")
     .map((s) => s.trim())
     .filter(Boolean),
-  keys: JSON.parse(env.NFSE_CERTIFICATE_KEYS!),
-  rootsPem: Buffer.from(env.NFSE_ICP_ROOTS_PEM_B64!, "base64").toString("utf8"),
+  keys,
+  rootsPem,
   authenticate: createFiscalAuthentication(admin),
   rpc: async (name, params) => {
     const { data, error } = await admin.rpc(name, params);
@@ -124,17 +142,8 @@ const handler = createFiscalHandler({
       503,
     );
   },
-  revocation: createRevocationChecker({
-    forge,
-    PKI,
-    ASN1,
-    fetcher: fetch,
-    allowedHosts: (env.NFSE_CRL_ALLOWED_HOSTS || "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  }),
-  transport: nodeNationalTransport(undefined, environment),
+  revocation,
+  transport: nationalTransport,
   sign: xml.sign,
   verifyResult: xml.verifyResult,
 });
@@ -204,11 +213,74 @@ const server = http.createServer(
     }
   },
 );
-server.listen(port, host, () =>
+// This deploy check runs only on demand at startup in a locked release.
+// It shares the operational custody and network code and never submits a DPS.
+async function verifyLockedConnection() {
+  let closeTransport: (() => void) | undefined;
+  let secret: Awaited<ReturnType<typeof openCertificate>> | undefined;
+  let phase = "custody";
+  try {
+    const { data, error } = await admin.rpc("nfse_fiscal_certificate", {
+      p_issuer_cnpj: ISSUER_CNPJ,
+    });
+    if (error || !data) throw new Error("A1 unavailable");
+    const { validFrom, validUntil } = data.metadata;
+    const now = Date.now();
+    if (!(Date.parse(validFrom) <= now && now < Date.parse(validUntil)))
+      throw new Error("A1 outside its validity period");
+    secret = await openCertificate(data.envelope, ISSUER_CNPJ, data.id, keys);
+    const cert = String(secret.certificatePem);
+    const chain = secret.chainPem as string[];
+    phase = "revocation";
+    await revocation(cert, chain, rootsPem);
+    phase = "national";
+    const transport = nationalTransport(
+      [cert, ...chain].join("\n"),
+      String(secret.privateKeyPem),
+    );
+    closeTransport = transport.close;
+    const lookup = await transport.query(
+      `/dps/DPS35485002${ISSUER_CNPJ}49999${"9".repeat(15)}`,
+    );
+    const verified =
+      dpsNotFound(lookup, 1) ||
+      (lookup.status === 200 && lookup.data?.tipoAmbiente === 1);
+    console.log(
+      JSON.stringify({
+        event: "fiscal_connection_check",
+        verified,
+        status: lookup.status,
+      }),
+    );
+  } catch {
+    console.log(
+      JSON.stringify({
+        event: "fiscal_connection_check",
+        verified: false,
+        phase,
+      }),
+    );
+  } finally {
+    closeTransport?.();
+    if (secret) {
+      secret.privateKeyPem = "";
+      secret.certificatePem = "";
+      secret.chainPem = [];
+    }
+  }
+}
+
+server.listen(port, host, () => {
   console.log(
     `Serviço NFS-e no ambiente ${environment}: http://${host}:${port}/nfse-fiscal`,
-  ),
-);
+  );
+  if (
+    environment === 1 &&
+    !productionArmed &&
+    process.argv.includes("--check-national")
+  )
+    void verifyLockedConnection();
+});
 for (const signal of ["SIGINT", "SIGTERM"])
   process.on(signal, () =>
     server.close(() => {
