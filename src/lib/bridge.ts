@@ -204,6 +204,12 @@ export async function deleteRemoteEntrySeries(seriesId: string) {
   );
 }
 
+export async function stopRemoteEntrySeries(entryId: string, date: string): Promise<string[]> {
+  return await withFreshSession(() =>
+    supabase.rpc("stop_entry_series", { p_entry_id: entryId, p_expected_date: date }),
+  ) as string[];
+}
+
 export async function deleteRemoteCategory(categoryId: string) {
   if (!uuid(categoryId)) return;
   await withFreshSession(() =>

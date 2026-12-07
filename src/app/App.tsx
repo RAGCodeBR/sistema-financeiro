@@ -18,12 +18,14 @@ import {
   deleteRemoteCategory,
   deleteRemoteEntries,
   deleteRemoteEntrySeries,
+  stopRemoteEntrySeries,
   saveRemoteCategory,
   saveRemoteCounterparty,
   saveRemoteEntries,
   setRemoteCounterpartyArchived,
 } from "../lib/bridge";
 import { addMonthsClamped, changedSeriesFields, seriesDueDate } from "../lib/seriesDates";
+import { incomeSchedule } from "../lib/incomeSchedule";
 import { filterEntriesByPeriodAndText, normalizeEntrySearch } from "../lib/entryPeriod";
 import { CountUp, CurrencyInput, Month, fmt, labelMonth, moneyInput, parseMoney } from "./shared";
 import TeamNotesScreen from "./TeamNotes";
@@ -372,7 +374,7 @@ const sameMonthParts = (count: number, total: number, baseDate: string) => {
   });
 };
 
-function nextRecurringEntries(entries: Entry[]) {
+function nextRecurringEntries(entries: Entry[], stops: Map<string, string>) {
   const startOfCurrentMonth = new Date(
     new Date().getFullYear(),
     new Date().getMonth(),
@@ -400,6 +402,8 @@ function nextRecurringEntries(entries: Entry[]) {
       .sort()
       .at(-1);
     if (!latestMonth) return;
+    const stopDate = stops.get(occurrences[0].seriesId!);
+    if (stopDate && latestMonth >= stopDate.slice(0, 7)) return;
     // The last month in a series is its template. A normal recurring entry
     // has one template; an adiantamento + saldo series has two or more, each
     // retaining its own date, amount, PIX and other details every month.
@@ -429,6 +433,7 @@ function nextRecurringEntries(entries: Entry[]) {
         )
           .toISOString()
           .slice(0, 10);
+        if (stopDate && dueDate >= stopDate) return;
         generated.push({
           ...template,
           // Deterministic IDs make concurrent projections from Master and
@@ -472,16 +477,27 @@ function Icon({
 }
 function ScopeDialog({
   action,
+  date,
+  future,
   close,
   one,
   series,
 }: {
   action: "editar" | "excluir";
+  date: string;
+  future: () => Promise<void>;
   close: () => void;
-  one: () => void;
-  series: () => void;
+  one: () => void | Promise<void>;
+  series: () => void | Promise<void>;
 }) {
-  const verb = action === "editar" ? "alterar" : "excluir";
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const run = async (apply: () => void | Promise<void>) => {
+    if (busy) return;
+    setBusy(true); setError("");
+    try { await apply(); close(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Não foi possível concluir. Atualize e tente novamente."); setBusy(false); }
+  };
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm">
       <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
@@ -496,30 +512,35 @@ function ScopeDialog({
             : "Excluir lançamento recorrente"}
         </h2>
         <p className="mt-2 text-sm text-gray-500">
-          Você quer {verb} somente este lançamento ou todos os lançamentos desta
-          série?
+          {action === "editar" ? "Quais lançamentos deseja alterar?" : "Quais lançamentos deseja excluir?"}
         </p>
         <div className="mt-6 grid gap-3">
           <button
-            onClick={one}
+            disabled={busy} onClick={() => void run(one)}
             className="rounded-xl border border-gray-200 px-4 py-3 text-sm font-medium text-gray-700 hover:bg-gray-50"
           >
             Somente este lançamento
           </button>
+          {action === "excluir" && <button disabled={busy} onClick={() => void run(future)}
+            className="rounded-xl border border-red-200 px-4 py-3 text-sm font-medium text-red-700">
+            Encerrar a partir deste lançamento
+            <span className="mt-1 block text-xs font-normal">Remove os previstos com vencimento em {date.split("-").reverse().join("/")} ou depois. Preserva os anteriores e tudo que já teve baixa.</span>
+          </button>}
           <button
-            onClick={series}
+            disabled={busy} onClick={() => void run(series)}
             className={`rounded-xl px-4 py-3 text-sm font-medium text-white ${action === "excluir" ? "bg-red-600" : "bg-blue-700"}`}
           >
             {action === "editar"
               ? "Alterar toda a série"
-              : "Excluir toda a série"}
+              : "Excluir toda a série, inclusive o histórico"}
           </button>
           <button
-            onClick={close}
+            disabled={busy} onClick={close}
             className="py-1 text-sm font-medium text-gray-400"
           >
             Cancelar
           </button>
+          {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
         </div>
       </div>
     </div>
@@ -1299,6 +1320,7 @@ function EntryForm({
     x: Omit<Entry, "id">,
     scope: "one" | "series",
     sameMonthParts?: SameMonthPart[],
+    saleParts?: ReturnType<typeof incomeSchedule>,
   ) => Promise<void>;
 }) {
   const [kind, setKind] = useState<Kind>(editing?.kind ?? (allowIncome ? initial : "despesa")),
@@ -1343,6 +1365,10 @@ function EntryForm({
     [recurrence, setRecurrence] = useState(editing?.recurrence === "mensal"),
     [installments, setInstallments] = useState(editing?.installments ?? 1),
     [sameMonthInstallments, setSameMonthInstallments] = useState(false),
+    [withDeposit, setWithDeposit] = useState(false),
+    [deposits, setDeposits] = useState<SameMonthPart[]>([{ date: "", amount: "" }]),
+    [balanceStart, setBalanceStart] = useState(""),
+    [balanceCount, setBalanceCount] = useState(1),
     [sameMonthPartCount, setSameMonthPartCount] = useState(2),
     [sameMonthPartsState, setSameMonthPartsState] = useState<SameMonthPart[]>(
       [],
@@ -1380,6 +1406,18 @@ function EntryForm({
       : !recurrence && installments <= 1 && !sameMonthInstallments);
   const paidNumber = parseMoney(paidValue);
   const amountNumber = parseMoney(amount);
+  const saleMode = withDeposit && kind === "receita" && !editing;
+  let saleParts: ReturnType<typeof incomeSchedule> | undefined;
+  let scheduleError = "";
+  if (saleMode) {
+    try {
+      saleParts = incomeSchedule(amountNumber, deposits.map((p, i) => ({
+        date: i === 0 ? date : p.date, amount: parseMoney(p.amount),
+      })), balanceStart, balanceCount);
+    } catch (err) {
+      scheduleError = err instanceof Error ? err.message : "Revise as parcelas.";
+    }
+  }
   const paidDiff =
     showPaidValue && Number.isFinite(paidNumber) && Number.isFinite(amountNumber)
       ? Math.round((paidNumber - amountNumber) * 100) / 100
@@ -1452,6 +1490,10 @@ function EntryForm({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const v = parseMoney(amount);
+    if (saleMode && !saleParts) {
+      setSaveError(scheduleError);
+      return;
+    }
     const contactName = beneficiary.trim().replace(/\s+/g, " ");
     if (!description.trim()) {
       setSaveError("Informe uma descrição para o lançamento.");
@@ -1550,6 +1592,7 @@ function EntryForm({
         },
         scope,
         sameMonthInstallments ? sameMonthPartsState : undefined,
+        saleParts,
       );
       if (removedAttachments.length) {
         try {
@@ -1605,6 +1648,7 @@ function EntryForm({
               type="button"
               onClick={() => {
                 setKind("despesa");
+                setWithDeposit(false);
                 setCounterpartyId("");
                 setBeneficiary("");
               }}
@@ -1849,11 +1893,11 @@ function EntryForm({
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
             <label className="text-xs font-medium">
-              Valor
+              {saleMode ? "Valor total da venda" : "Valor"}
               <CurrencyInput value={amount} onChange={setAmount} />
             </label>
             <label className="text-xs font-medium">
-              {kind === "receita" ? "Data prevista" : "Data"}
+              {saleMode ? "Vencimento da primeira entrada" : kind === "receita" ? "Data prevista" : "Data"}
               <input
                 required
                 type="date"
@@ -1863,7 +1907,7 @@ function EntryForm({
               />
             </label>
             <label className="text-xs font-medium">
-              Situação
+              {saleMode ? "Situação da primeira entrada" : "Situação"}
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as Entry["status"])}
@@ -1925,7 +1969,7 @@ function EntryForm({
           )}
           {kind === "receita" && (
             <label className="block text-xs font-medium">
-              Data recebida
+              {saleMode ? "Data recebida da primeira entrada" : "Data recebida"}
               <input
                 type="date"
                 value={paidDate}
@@ -1943,6 +1987,52 @@ function EntryForm({
             </p>
           )}
           <div className="grid gap-3 rounded-xl border border-blue-100 bg-blue-50/60 p-4 sm:grid-cols-2">
+            {kind === "receita" && !editing && (
+              <label className="col-span-full flex items-center gap-2 text-sm font-medium">
+                <input type="checkbox" checked={saleMode} onChange={e => {
+                  setWithDeposit(e.target.checked);
+                  setSaveError("");
+                  if (e.target.checked) {
+                    setRecurrence(false); setInstallments(1); setSameMonthInstallments(false);
+                    if (!balanceStart && date) setBalanceStart(addMonthsClamped(date, 1));
+                  }
+                }} />
+                Venda com entrada e saldo parcelado
+              </label>
+            )}
+            {saleMode ? <div className="col-span-full space-y-3 rounded-xl bg-white p-4">
+              {deposits.map((part, index) => <div key={index} className="flex flex-wrap items-end gap-3">
+                <label className="min-w-32 flex-1 text-xs font-medium">Valor da entrada {index + 1}
+                  <CurrencyInput value={part.amount} onChange={amount => setDeposits(old => old.map((p,i) => i === index ? {...p, amount} : p))} />
+                </label>
+                {index > 0 && <>
+                  <label className="text-xs font-medium">Vencimento da entrada {index + 1}
+                    <input required type="date" value={part.date} onChange={e => setDeposits(old => old.map((p,i) => i === index ? {...p, date: e.target.value} : p))}
+                      className="mt-1.5 block rounded-xl border bg-gray-50 p-3" />
+                  </label>
+                  <button type="button" className="p-2 text-xs text-red-700" onClick={() => setDeposits(old => old.filter((_,i) => i !== index))}>Remover</button>
+                </>}
+              </div>)}
+              <button type="button" className="text-sm font-semibold text-blue-700" onClick={() => {
+                const last = deposits.length === 1 ? date : deposits[deposits.length - 1].date;
+                const next = last ? addMonthsClamped(last, 1) : "";
+                setDeposits(old => [...old, {date: next, amount: ""}]);
+                if (next && next >= balanceStart) setBalanceStart(addMonthsClamped(next, 1));
+              }}>+ Adicionar outra entrada</button>
+              <div className="flex flex-wrap gap-4 border-t pt-3">
+                <label className="text-xs font-medium">Primeiro vencimento do saldo
+                  <input type="date" required value={balanceStart} onChange={e => setBalanceStart(e.target.value)} className="mt-1 block rounded-xl border p-2" />
+                </label>
+                <label className="text-xs font-medium">Parcelas mensais do saldo
+                  <input type="number" min="1" max="120" required value={balanceCount || ""} onChange={e => setBalanceCount(Number(e.target.value))} className="mt-1 block w-20 rounded-xl border p-2" />
+                </label>
+              </div>
+              {saleParts ? <details className="text-sm"><summary className="cursor-pointer font-medium text-blue-800">
+                Saldo a parcelar: {fmt(saleParts.slice(deposits.length).reduce((s,p) => s + p.amount, 0))} · Ver cronograma
+              </summary><ul className="mt-2 max-h-48 overflow-y-auto">{saleParts.map(p => <li key={p.label}>{p.label} · {p.date.split("-").reverse().join("/")} · {fmt(p.amount)}</li>)}</ul></details>
+                : <p className="text-xs text-slate-600">{scheduleError}</p>}
+              <p className="text-xs text-slate-500">Somente a primeira entrada usa a situação informada acima. Os demais vencimentos ficam a receber.</p>
+            </div> : <>
             <label className="flex items-center gap-2 text-sm font-medium">
               <input
                 type="checkbox"
@@ -2134,6 +2224,7 @@ function EntryForm({
                 {fmt((parseMoney(amount) || 0) / installments)}.
               </p>
             )}
+            </>}
           </div>
         </div>
         <footer className="relative flex gap-3 border-t bg-gray-50 px-6 py-4">
@@ -4174,22 +4265,24 @@ function App() {
         }
         // Keep recurring series alive without pre-creating decades of records.
         // Only missing months inside the rolling three-year window are written.
-        const projectedEntries = nextRecurringEntries(
-          loadedEntries.filter((entry) => entry.kind === "despesa" || currentUser.role === "master"),
-        );
         let entriesToShow = loadedEntries;
-        if (projectedEntries.length) {
-          try {
+        try {
+          const stops = await readAuthenticatedRows<{ series_id: string; stop_date: string }>("entry_series_stops", "series_id.asc");
+          const projectedEntries = nextRecurringEntries(
+            loadedEntries.filter((entry) => entry.kind === "despesa" || currentUser.role === "master"),
+            new Map(stops.map(s => [s.series_id, s.stop_date])),
+          );
+          if (projectedEntries.length) {
             await saveRemoteEntries(projectedEntries);
             entriesToShow = [...projectedEntries, ...loadedEntries];
-          } catch (projectionError) {
+          }
+        } catch (projectionError) {
             // Existing financial data remains available even if extending the
             // forecast fails; it will be retried the next time the app opens.
             console.error(
               "Fincore: falha ao estender recorrências",
               projectionError,
             );
-          }
         }
         if (!active) return;
         setEntries(entriesToShow);
@@ -4687,6 +4780,7 @@ function App() {
       data: Omit<Entry, "id">,
       scope: "one" | "series",
       monthParts?: SameMonthPart[],
+      saleParts?: ReturnType<typeof incomeSchedule>,
     ) => {
       // Lançamento avulso editado para dividir/parcelar/recorrente: cria a
       // série nova e só depois apaga o original (se algo falhar, ele fica).
@@ -4742,6 +4836,19 @@ function App() {
         setEntries(updated);
         void refreshContacts();
         setEditing(null);
+        return;
+      }
+      if (saleParts?.length && !editing && data.kind === "receita") {
+        const seriesId = id();
+        const created: Entry[] = saleParts.map((p, i) => ({
+          ...data, id: id(), seriesId, amount: p.amount, date: p.date,
+          installment: p.label, installments: 1, recurrence: "nenhuma",
+          status: i === 0 ? data.status : "previsto",
+          paidDate: i === 0 && data.status === "realizado" ? data.paidDate : "",
+        }));
+        await saveRemoteEntries(created);
+        setEntries(old => [...created, ...old]);
+        void refreshContacts();
         return;
       }
       if (monthParts?.length) {
@@ -6211,26 +6318,29 @@ function App() {
       {scopeDialog && (
         <ScopeDialog
           action={scopeDialog.action}
+          date={scopeDialog.entry.date}
+          future={async () => {
+            const removed = new Set(await stopRemoteEntrySeries(scopeDialog.entry.id, scopeDialog.entry.date));
+            setEntries(old => old.filter(entry => !removed.has(entry.id)));
+          }}
           close={() => setScopeDialog(null)}
           one={() => {
             const d = scopeDialog;
-            if (d.action === "excluir") remove(d.entry, "one");
+            if (d.action === "excluir") return remove(d.entry, "one");
             else {
               setEditScope("one");
               setEditing(d.entry);
               setModal(d.entry.kind);
             }
-            setScopeDialog(null);
           }}
           series={() => {
             const d = scopeDialog;
-            if (d.action === "excluir") remove(d.entry, "series");
+            if (d.action === "excluir") return remove(d.entry, "series");
             else {
               setEditScope("series");
               setEditing(d.entry);
               setModal(d.entry.kind);
             }
-            setScopeDialog(null);
           }}
         />
       )}{" "}
