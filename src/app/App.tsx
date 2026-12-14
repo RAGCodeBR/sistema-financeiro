@@ -1553,15 +1553,7 @@ function EntryForm({
       const folder = editing?.id ?? (crypto.randomUUID?.() ?? `${Date.now()}`);
       const uploaded: string[] = [];
       for (const file of newFiles) {
-        // A chave do Storage precisa ser ASCII: remove acentos e troca
-        // qualquer caractere fora de [A-Za-z0-9._-] por "_".
-        const safe = file.name
-          .normalize("NFD")
-          .replace(/[̀-ͯ]/g, "")
-          .replace(/[^\w.\-]+/g, "_");
-        const path = `${folder}/${Date.now()}-${safe}`;
-        await uploadEntryAttachment(path, file);
-        uploaded.push(path);
+        uploaded.push(await uploadEntryAttachment(folder, file));
       }
       const attachments = [...existingAttachments, ...uploaded];
       await save(

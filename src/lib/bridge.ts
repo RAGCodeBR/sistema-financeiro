@@ -1,5 +1,6 @@
 import { supabase } from "./supabase";
 import { isNetworkFailure, networkUploadMessage } from "./files";
+import { storeEntryAttachment } from "./entryAttachment";
 
 const uuid = (value: unknown) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
@@ -105,8 +106,22 @@ async function uploadFile(bucket: string, path: string, file: File) {
   }
 }
 
-export async function uploadEntryAttachment(path: string, file: File) {
-  return uploadFile(attachmentsBucket, path, file);
+export async function uploadEntryAttachment(folder: string, file: File) {
+  const storage = supabase.storage.from(attachmentsBucket);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error || !data.session) throw new Error("Sessão expirada. Entre novamente para anexar o arquivo.");
+      return await storeEntryAttachment(folder, file, (path, body, options) => storage.upload(path, body, options));
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      if (isNetworkFailure(detail) && !attempt) continue;
+      const reason = /row.level security|unauthori[sz]ed|access denied/i.test(detail)
+        ? "O armazenamento recusou o envio com o acesso atual."
+        : isNetworkFailure(detail) ? "Verifique a conexão e tente novamente." : detail;
+      throw new Error(`Não foi possível anexar "${file.name}". ${reason} O lançamento não foi salvo.`);
+    }
+  }
 }
 
 export async function signedAttachmentUrl(path: string) {
