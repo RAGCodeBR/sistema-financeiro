@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, Fragment, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   readAuthenticatedRows,
   supabase,
@@ -2917,8 +2917,8 @@ function Entries({
                       </span>
                     )}
                   </td>
-                  <td className={`${td} whitespace-nowrap text-right tabular-nums ${x.kind === "receita" ? "text-[#346538]" : "text-[#14213d]"}`}>
-                    {x.kind === "receita" ? "+" : "−"} {fmt(entryValue(x))}
+                  <td translate="no" className={`${td} whitespace-nowrap text-right tabular-nums ${x.kind === "receita" ? "text-[#346538]" : "text-[#14213d]"}`}>
+                    <span key={`${x.kind}:${entryValue(x)}`}>{`${x.kind === "receita" ? "+" : "−"} ${fmt(entryValue(x))}`}</span>
                   </td>
                   <td className={`${td} whitespace-nowrap text-right`}>
                     {canChange && (
@@ -4081,6 +4081,8 @@ function Reports({
   );
 }
 function App() {
+  // A read started before an edit was persisted may return the old amount afterwards.
+  const entryEditRevision = useRef(0);
   const [screen, setScreen] = useState("dashboard"),
     // The cached profile is only a convenience for the next paint. It can never
     // be the source of truth: a different Supabase session may be active in this
@@ -4343,9 +4345,10 @@ function App() {
     const refreshEntries = async () => {
       if (busy || document.visibilityState === "hidden") return;
       busy = true;
+      const revisionAtRead = entryEditRevision.current;
       try {
         const rows = await readAuthenticatedRows<any>("entries", "date.desc");
-        if (!cancelled) {
+        if (!cancelled && revisionAtRead === entryEditRevision.current) {
           setEntries(rows.map((row: any) => ({
             ...row,
             seriesId: row.series_id || undefined,
@@ -4855,7 +4858,9 @@ function App() {
           isWholeSeries ? x.seriesId === editing.seriesId : x.id === editing.id,
         );
         await saveRemoteEntries(changed);
-        setEntries(updated);
+        entryEditRevision.current++;
+        const savedById = new Map(changed.map(entry => [entry.id, entry] as const));
+        setEntries(latest => latest.map(entry => savedById.get(entry.id) ?? entry));
         void refreshContacts();
         setEditing(null);
         return;
