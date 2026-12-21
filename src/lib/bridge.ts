@@ -1,6 +1,7 @@
 import { supabase } from "./supabase";
 import { isNetworkFailure, networkUploadMessage } from "./files";
 import { storeEntryAttachment } from "./entryAttachment";
+import { SettlementConflict } from "./settlements";
 
 const uuid = (value: unknown) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
@@ -12,7 +13,7 @@ type RemoteError = {
 
 function writeError(error: RemoteError) {
   if (error.code === "PGRST116")
-    return new Error("Este lançamento mudou ou não está mais disponível. Atualize a página e confira as baixas antes de tentar novamente.");
+    return new Error("Este registro mudou ou não está mais disponível. Atualize a página e confira os dados.");
   if ((error.code === "PGRST204" || error.code === "42703") && error.message?.includes("settlement"))
     return new Error("As baixas parciais ainda não estão habilitadas neste banco. Nenhum valor foi alterado.");
   if (error.code === "23505")
@@ -35,7 +36,7 @@ function writeError(error: RemoteError) {
  * RLS always evaluates the active login instead of a token restored by the
  * browser from an older session.
  */
-async function withFreshSession<T>(write: () => PromiseLike<{ data: T; error: any }>) {
+async function withFreshSession<T>(write: () => PromiseLike<{ data: T; error: any }>, mapError = writeError) {
   const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
   if (refreshError || !refreshed.session)
     throw new Error("Sua sessão expirou. Entre novamente para salvar os dados.");
@@ -47,7 +48,7 @@ async function withFreshSession<T>(write: () => PromiseLike<{ data: T; error: an
     const { data, error } = await supabase.auth.refreshSession();
     if (!error && data.session) result = await write();
   }
-  if (result.error) throw writeError(result.error);
+  if (result.error) throw mapError(result.error);
   return result.data;
 }
 
@@ -175,6 +176,10 @@ export async function updateRemoteEntry(original: any, updated: any, paymentOnly
     if (changed || original.settlement_version != null)
       query = query.eq("settlement_version", original.settlement_version ?? 0);
     return query.select("id").single();
+  }, error => {
+    if (error.code === "PGRST116" || /histórico de baixas mudou|histórico não corresponde|versão do lançamento mudou|lançamento já foi quitado/i.test(error.message ?? ""))
+      return new SettlementConflict();
+    return writeError(error);
   });
 }
 

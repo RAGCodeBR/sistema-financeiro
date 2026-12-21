@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { financialRows, recordPayment, remaining, reversePayment } from "../src/lib/settlements.ts";
+import { correctPaymentDates, financialRows, recordPayment, remaining, reversePayment, SettlementConflict } from "../src/lib/settlements.ts";
 import { filterFinanceEntries, summarizeEntries } from "../src/lib/financeExport.ts";
 
 const today = "2026-12-21";
@@ -8,6 +8,56 @@ const entry = { id: "a", kind: "despesa", amount: 15000, date: "2026-12-30",
   status: "previsto", unit: "Consultoria", category: "Serviços", seriesId: "s", recurrence: "mensal" };
 const pay = (item, amount, date = today, choice = "partial") =>
   recordPayment(item, amount, date, today, choice, "banco");
+
+for (const kind of ["despesa", "receita"]) {
+  test(kind + ": só o saldo passa para janeiro, sem deslocar a série ou a baixa", () => {
+    const first = { ...entry, kind };
+    const next = { ...first, id: "b", date: "2027-01-30" };
+    const item = recordPayment(first, 5000, today, today, "partial", "banco", "2027-01-05");
+    const change = { id: item.settlements[0].id, date: "2026-12-19" };
+    const corrected = correctPaymentDates(item, change, today);
+    assert.equal(corrected.date, first.date);
+    assert.deepEqual(corrected.settlements, [{ ...item.settlements[0], ...change }]);
+    assert.equal(correctPaymentDates(corrected, change, today), corrected);
+    const rows = financialRows([JSON.parse(JSON.stringify(corrected)), next]);
+    assert.deepEqual(rows.map(r => [r.date, r.amount, r.status]), [
+      ["2027-01-05", 10000, "previsto"], ["2026-12-19", 5000, "realizado"], [next.date, 15000, "previsto"],
+    ]);
+    assert.equal(rows[1].dueDate, first.date);
+    const dec = summarizeEntries(filterFinanceEntries(rows, { to: "2026-12-31" }));
+    assert.equal(dec[kind === "despesa" ? "pago" : "recebido"], 5000);
+    assert.equal(dec.aPagar + dec.aReceber, 0);
+    const late = today => filterFinanceEntries(rows, { view: "atrasadas", today });
+    assert.deepEqual(late("2027-01-05"), []);
+    assert.deepEqual(late("2027-01-06"), [rows[0]]);
+    const second = pay(corrected, 2000);
+    assert.equal(financialRows([second])[0].date, "2027-01-05");
+    assert.equal(financialRows([second])[2].dueDate, "2027-01-05");
+    const reverted = reversePayment(second, second.settlements[1].id);
+    assert.equal(financialRows([reversePayment(reverted, change.id)])[0].date, first.date);
+  });
+}
+
+test("permite manter um vencimento atrasado, mas valida o novo e impede reagendar uma quitação", () => {
+  const late = { ...entry, date: "2026-12-01" };
+  assert.equal(financialRows([pay(late, 5000)])[0].date, late.date);
+  for (const due of ["", "2026-12-20", "2027-02-29"])
+    assert.throws(() => recordPayment(late, 5000, today, today, "partial", null, due), /vencimento/);
+  for (const [amount, choice] of [[15000, "partial"], [5000, "discount"]])
+    assert.throws(() => recordPayment(entry, amount, today, today, choice, null, entry.date), /saldo em aberto/);
+  assert.throws(() => correctPaymentDates(late, { id: "antiga", date: today }, today), SettlementConflict);
+});
+
+test("corrigir uma baixa quitada recalcula a data final, sem abrir saldo", () => {
+  const first = pay(entry, 5000, "2026-12-18");
+  const full = pay(first, 10000);
+  const edit = { id: full.settlements[1].id, date: "2026-12-15" };
+  const changed = correctPaymentDates(full, edit, today);
+  assert.equal(changed.paidDate, "2026-12-18");
+  assert.equal(changed.status, "realizado");
+  assert.equal(summarizeEntries(financialRows([changed])).pago, entry.amount);
+  assert.throws(() => correctPaymentDates(full, { ...edit, nextDueDate: entry.date }, today), /última baixa/);
+});
 
 test("pagamento do Lauro: saldo na lista, baixa separada e nenhuma réplica na série", () => {
   const next = { ...entry, id: "b", date: "2027-01-30" };

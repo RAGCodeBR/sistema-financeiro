@@ -2,6 +2,8 @@
 export type Payment = {
   id: string;
   date: string;
+  // Só o saldo desta ocorrência muda de vencimento, nunca a data-base da série.
+  nextDueDate?: string;
   cents: number;
   // Diferença na quitação: juros são positivos, desconto é negativo.
   adjustment: number;
@@ -22,6 +24,28 @@ export const cents = (value: number) => Math.round(value * 100);
 export const principal = (p: Payment) => p.cents - p.adjustment;
 export const remaining = (amount: number, payments: Payment[] = []) =>
   cents(amount) - payments.reduce((total, p) => total + principal(p), 0);
+
+export class SettlementConflict extends Error {
+  constructor() {
+    super("Este lançamento mudou. Esta tentativa não foi salva. Confira o histórico de baixas antes de continuar.");
+  }
+}
+
+export function balanceDueDate(original: string, payments: Payment[] = []) {
+  return payments.reduce((due, payment) => payment.nextDueDate ?? due, original);
+}
+
+function validDay(date: string) {
+  return /^\d{4}-\d\d-\d\d$/.test(date) && !date.startsWith("0000") &&
+    Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
+}
+
+function validateDates(date: string, today: string, nextDueDate?: string) {
+  if (!validDay(date) || date > today)
+    throw new Error("Informe a data efetiva da baixa, até hoje.");
+  if (nextDueDate !== undefined && (!validDay(nextDueDate) || nextDueDate < date))
+    throw new Error("Informe um novo vencimento igual ou posterior à data da baixa.");
+}
 
 export function paymentPreview(balance: number, value: number, difference: Difference) {
   const paid = cents(value);
@@ -45,16 +69,16 @@ function withHistory<T extends Title>(entry: T, payments: Payment[]): T {
 
 export function recordPayment<T extends Title>(
   entry: T, value: number, date: string, today: string, difference: Difference,
-  bankId?: string | null,
+  bankId?: string | null, nextDueDate?: string,
 ): T {
   const balance = remaining(entry.amount, entry.settlements);
   if (entry.status !== "previsto" || balance <= 0) throw new Error("Este lançamento já foi quitado.");
   const { cents: paid, adjustment, left } = paymentPreview(balance, value, difference);
   if (!Number.isSafeInteger(paid) || paid <= 0 || !Number.isSafeInteger(balance))
     throw new Error("Informe um valor maior que zero.");
-  if (!/^\d{4}-\d\d-\d\d$/.test(date) || date > today ||
-      !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date)
-    throw new Error("Informe a data efetiva da baixa, até hoje.");
+  validateDates(date, today, nextDueDate);
+  if (nextDueDate !== undefined && left === 0)
+    throw new Error("Só é possível reagendar um saldo em aberto.");
   if (paid < balance && !difference)
     throw new Error("Escolha se a diferença ficará em aberto ou será um desconto.");
   if (entry.kind === "receita" && adjustment !== 0)
@@ -68,7 +92,27 @@ export function recordPayment<T extends Title>(
   }
   return withHistory(entry, [...(entry.settlements || []), {
     id: crypto.randomUUID(), cents: paid, date, adjustment, bankId: bankId || null,
+    ...(nextDueDate !== undefined ? { nextDueDate } : {}),
   }]);
+}
+
+export type DateCorrection = { id: string; date: string; nextDueDate?: string };
+
+/** Uma correção não é outra baixa. O banco também confere ID, valor e versão. */
+export function correctPaymentDates<T extends Title>(entry: T, correction: DateCorrection, today: string): T {
+  const payments = entry.settlements ?? [];
+  const current = payments.find(p => p.id === correction.id);
+  if (!current) throw new SettlementConflict();
+  const nextDueDate = "nextDueDate" in correction ? correction.nextDueDate : current.nextDueDate;
+  if (current.nextDueDate !== nextDueDate &&
+      (current !== payments.at(-1) || entry.status !== "previsto"))
+    throw new Error("Só é possível reagendar o saldo em aberto da última baixa.");
+  validateDates(correction.date, today, nextDueDate);
+  if (current.date === correction.date && current.nextDueDate === nextDueDate) return entry;
+  const edited = { ...current, date: correction.date };
+  if (nextDueDate === undefined) delete edited.nextDueDate;
+  else edited.nextDueDate = nextDueDate;
+  return withHistory(entry, payments.map(p => p === current ? edited : p));
 }
 
 export function reversePayment<T extends Title>(entry: T, paymentId: string): T {
@@ -89,15 +133,18 @@ export function financialRows<T extends Title & { id: string; date: string }>(en
     const left = remaining(entry.amount, entry.settlements);
     if (left > 0) rows.push({
       ...entry, source: entry, amount: left / 100, status: "previsto",
+      date: balanceDueDate(entry.date, entry.settlements),
       paidDate: "", juros: 0, discount: 0,
     });
+    let dueDate = entry.date;
     for (const p of entry.settlements) {
       rows.push({
         ...entry, source: entry, payment: p, id: entry.id + ":" + p.id,
-        status: "realizado", amount: principal(p) / 100, dueDate: entry.date,
+        status: "realizado", amount: principal(p) / 100, dueDate,
         date: p.date, paidDate: p.date, bankId: p.bankId,
         juros: Math.max(0, p.adjustment) / 100, discount: Math.max(0, -p.adjustment) / 100,
       });
+      dueDate = p.nextDueDate ?? dueDate;
     }
   }
   return rows;

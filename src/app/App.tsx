@@ -28,8 +28,8 @@ import {
 } from "../lib/bridge";
 import { addMonthsClamped, changedSeriesFields, seriesDueDate } from "../lib/seriesDates";
 import { planSale, type SalePart, type SaleEdit } from "../lib/incomeSchedule";
-import { financialRows, recordPayment, remaining, type Payment, type Difference } from "../lib/settlements";
-import { PaymentFields, PaymentHistory, SettlementDialog } from "./Settlement";
+import { balanceDueDate, correctPaymentDates, financialRows, recordPayment, remaining, SettlementConflict, type Payment, type Difference } from "../lib/settlements";
+import { BalanceDueChoice, PaymentFields, PaymentHistory, ReviewConflict, SettlementDialog } from "./Settlement";
 import { filterEntriesByPeriodAndText, normalizeEntrySearch } from "../lib/entryPeriod";
 import { CountUp, CurrencyInput, Month, fmt, labelMonth, moneyInput, parseMoney } from "./shared";
 import TeamNotesScreen from "./TeamNotes";
@@ -131,6 +131,21 @@ type Entry = {
   payment?: Payment;
   dueDate?: string;
 };
+function entryFromRow(row: any): Entry {
+  return {
+    ...row,
+    seriesId: row.series_id || undefined,
+    counterpartyId: row.counterparty_id ?? undefined,
+    amount: Number(row.amount),
+    juros: row.juros != null ? Number(row.juros) : 0,
+    paidDate: row.paid_date || undefined,
+    discount: row.discount != null ? Number(row.discount) : undefined,
+    bankId: row.bank_id,
+    nature: row.expense_nature, purchaseDate: row.purchase_date, cardLast4: row.card_last4, cardKey: row.card_key,
+    cardSourceKey: row.card_source_key ? sourceKeyString(row.card_source_key) : undefined,
+  };
+}
+
 // Valor que efetivamente saiu/entrou: numa despesa já paga, soma os juros e
 // abate o desconto.
 const entryValue = (entry: Entry) =>
@@ -1320,6 +1335,7 @@ function EntryForm({
   allowIncome = true,
   editing,
   scope: initialScope,
+  refresh,
   requestDelete,
   close,
   save,
@@ -1334,6 +1350,7 @@ function EntryForm({
   allowIncome?: boolean;
   editing: Entry | null;
   scope?: "one" | "series";
+  refresh: () => Promise<void>;
   requestDelete: (entry: Entry) => void;
   close: () => void;
   save: (
@@ -1373,6 +1390,9 @@ function EntryForm({
         : "",
     ),
     [difference, setDifference] = useState<Difference>(editing?.discount && editing.status === "previsto" ? "" : "partial"),
+    [nextDueDate, setNextDueDate] = useState<string>(),
+    [correction, setCorrection] = useState<Payment | null>(null),
+    [conflict, setConflict] = useState(false),
     [bankId, setBankId] = useState<string>(editing?.bankId ?? ""),
     [dragging, setDragging] = useState(false),
     [paidDate, setPaidDate] = useState(editing?.paidDate ?? ""),
@@ -1433,6 +1453,7 @@ function EntryForm({
   const paidNumber = parseMoney(paidValue);
   const amountNumber = parseMoney(amount);
   const paymentBalance = remaining(amountNumber, editing?.settlements);
+  const dueDate = balanceDueDate(date, editing?.settlements);
   const saleToday = new Date().toLocaleDateString("sv-SE");
   const salePlan = saleMode ? planSale(amountNumber, date, entryCount, balanceCount, saleEdits, saleToday, kind) : undefined;
   const saleParts = salePlan?.parts;
@@ -1512,6 +1533,7 @@ function EntryForm({
   }, [kind, unit, categories]);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving || conflict) return;
     const v = parseMoney(amount);
     if (saleMode && !saleParts) {
       setSaveError(salePlan?.error || "Revise os vencimentos.");
@@ -1543,17 +1565,32 @@ function EntryForm({
       setSaveError("Confirme o desconto ou reverta a baixa para registrar um pagamento parcial.");
       return;
     }
-    if (canRecord && hasPayments && !paidValue && paidDate) {
+    if (canRecord && hasPayments && !correction && !paidValue && paidDate) {
       setSaveError("Informe o valor desta baixa ou limpe a data para editar sem registrar um pagamento.");
       return;
     }
-    if (canRecord && paidValue) {
+    if (correction && editing) {
+      try {
+        const corrected = correctPaymentDates(editing, {
+          id: correction.id, date: correction.date, nextDueDate: nextDueDate ?? correction.nextDueDate,
+        }, saleToday);
+        settlement = {
+          settlements: corrected.settlements, settlement_version: corrected.settlement_version,
+          status: corrected.status, paidDate: corrected.paidDate, bankId: corrected.bankId,
+          juros: corrected.juros, discount: corrected.discount,
+        };
+      } catch (error) {
+        setSaveError(error instanceof Error ? error.message : "Confira as datas da baixa.");
+        return;
+      }
+    } else if (canRecord && paidValue) {
       try {
         const paid = recordPayment({
           kind, amount: v, status: "previsto" as Entry["status"],
           settlements: editing?.settlements, settlement_version: editing?.settlement_version,
           paidDate: "", discount: 0, juros: 0, bankId: bankId || null,
-        }, paidNumber, paidDate, saleToday, difference, kind === "despesa" ? bankId : null);
+        }, paidNumber, paidDate, saleToday, difference, kind === "despesa" ? bankId : null,
+          difference === "partial" && Math.round(paidNumber * 100) < paymentBalance ? nextDueDate : undefined);
         settlement = paid;
       } catch (error) {
         setSaveError(error instanceof Error ? error.message : "Revise a baixa.");
@@ -1653,6 +1690,10 @@ function EntryForm({
       }
       close();
     } catch (error) {
+      if (editing && error instanceof SettlementConflict) {
+        setConflict(true);
+        return;
+      }
       setSaveError(
         error instanceof Error
           ? error.message
@@ -1949,10 +1990,11 @@ function EntryForm({
                 : <CurrencyInput value={amount} onChange={setAmount} />}
             </label>
             {!saleMode && <><label className="text-xs font-medium">
-              {kind === "receita" ? "Data prevista" : "Data"}
+              {hasPayments && scope === "one" ? "Vencimento original" : kind === "receita" ? "Data prevista" : "Data"}
               <input
                 required
                 type="date"
+                readOnly={hasPayments && scope === "one"}
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
                 className="mt-1.5 w-full rounded-xl border bg-gray-50 p-3 text-sm font-normal"
@@ -1976,13 +2018,33 @@ function EntryForm({
               </select>}
             </label></>}
           </div>
-          {hasPayments && <PaymentHistory entry={editing!} banks={banks} />}
-          {canRecord && <div className="grid gap-4 sm:grid-cols-2">
+          {hasPayments && <PaymentHistory entry={editing!} banks={banks}
+            onEditDates={scope === "one" && !paidValue && !correction ? payment => {
+              setCorrection(payment); setNextDueDate(undefined); setSaveError("");
+            } : undefined} />}
+          {correction && <section className="space-y-3 rounded-xl border border-blue-200 p-4 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong>Editar baixa de {fmt(correction.cents / 100)}</strong>
+              <button type="button" className="text-xs font-medium text-blue-700"
+                onClick={() => { setCorrection(null); setNextDueDate(undefined); setSaveError(""); }}>Cancelar correção</button>
+            </div>
+            <label className="block text-xs font-medium">
+              {kind === "despesa" ? "Data do pagamento" : "Data do recebimento"}
+              <input type="date" required max={saleToday} value={correction.date}
+                onChange={e => setCorrection({ ...correction, date: e.target.value })}
+                className="mt-1.5 block w-full rounded-xl border bg-gray-50 p-3 text-sm font-normal" />
+            </label>
+            {paymentBalance > 0 && editing?.settlements?.at(-1)?.id === correction.id &&
+              <BalanceDueChoice {...{dueDate, nextDueDate, setNextDueDate}} date={correction.date} left={paymentBalance} />}
+            <p className="text-xs text-slate-600">A correção mantém o valor e não registra outra baixa.</p>
+          </section>}
+          {canRecord && !correction && <div className="grid gap-4 sm:grid-cols-2">
             <PaymentFields expense={kind === "despesa"} balance={paymentBalance}
+              {...{dueDate, nextDueDate, setNextDueDate}}
               value={paidValue} setValue={setPaidValue} date={paidDate} setDate={setPaidDate}
               today={saleToday} difference={difference} setDifference={setDifference} optional />
           </div>}
-          {kind === "despesa" && !saleMode && (!hasPayments || canRecord) && (
+          {kind === "despesa" && !saleMode && !correction && (!hasPayments || canRecord) && (
             <div className="grid gap-4 sm:grid-cols-2">
               {showPaidValue && (
                 <label className="text-xs font-medium">
@@ -2144,25 +2206,28 @@ function EntryForm({
               </label>
             )}
             {editing?.seriesId && (
-              <label className="col-span-full flex gap-3 text-xs font-medium text-blue-800">
-                Alterar:{" "}
-                <span>
+              <div role="radiogroup" aria-label="Alterar" className="col-span-full flex flex-wrap gap-3 text-xs font-medium text-blue-800">
+                Alterar:
+                <label>
                   <input
                     type="radio"
+                    name="editScope"
                     checked={scope === "one"}
                     onChange={() => setScope("one")}
                   />{" "}
                   Este mês
-                </span>
-                <span>
+                </label>
+                <label className="has-[:disabled]:opacity-50">
                   <input
                     type="radio"
+                    name="editScope"
                     checked={scope === "series"}
+                    disabled={!!correction || (canRecord && !!paidValue)}
                     onChange={() => setScope("series")}
                   />{" "}
                   Toda a série
-                </span>
-              </label>
+                </label>
+              </div>
             )}
             {(!editing || standaloneEdit) && (
               <div className="col-span-full border-t border-blue-100 pt-3">
@@ -2308,8 +2373,9 @@ function EntryForm({
           </div>
         </div>
         <footer className="relative flex flex-wrap gap-3 border-t bg-gray-50 px-6 py-4">
+          {conflict && <ReviewConflict refresh={refresh} />}
           {editing && (editing.kind !== "receita" || allowIncome) && (
-            <button type="button" disabled={saving} onClick={() => requestDelete(editing)}
+            <button type="button" disabled={saving || conflict} onClick={() => requestDelete(editing)}
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 sm:w-auto">
               <Trash2 aria-hidden="true" className="h-5 w-5" /> Excluir lançamento
             </button>
@@ -2322,13 +2388,13 @@ function EntryForm({
             Cancelar
           </button>
           <button
-            disabled={saving}
+            disabled={saving || conflict}
             className="flex-1 rounded-xl bg-blue-700 py-2.5 text-sm font-medium text-white disabled:opacity-60"
           >
-            {saving ? "Salvando no banco..." : "Salvar"}
+            {saving ? "Salvando no banco..." : correction ? "Salvar correção" : "Salvar"}
           </button>
-          {saveError && (
-            <p className="absolute -top-5 left-6 text-xs font-medium text-red-600">
+          {saveError && !conflict && (
+            <p role="alert" className="w-full text-xs font-medium text-red-600">
               {saveError}
             </p>
           )}
@@ -3027,7 +3093,7 @@ function Entries({
                       <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-md bg-slate-50 px-3 py-2.5 text-[13.5px] text-slate-600">
                         <span>{entryScheduleLabel(x)}</span>
                         {x.source && <div className="basis-full">
-                          <p className="mb-1">Vencimento: {day(original.date)}</p>
+                          <p className="mb-1">Vencimento original: {day(original.date)}</p>
                           <PaymentHistory entry={original} banks={banks} />
                         </div>}
                         {bankName(x.bankId) && <span>Banco: <b className="text-slate-800">{bankName(x.bankId)}</b></span>}
@@ -4170,6 +4236,7 @@ function App() {
     [editingCategory, setEditingCategory] = useState<Category | null>(null),
     [deletingCategory, setDeletingCategory] = useState<Category | null>(null),
     [editing, setEditing] = useState<Entry | null>(null),
+    [formRevision, setFormRevision] = useState(0),
     [settlementEntry, setSettlementEntry] = useState<Entry | null>(null),
     [scopeDialog, setScopeDialog] = useState<{
       entry: Entry;
@@ -4320,18 +4387,7 @@ function App() {
           readAuthenticatedRows<any>("accounts"),
         ]);
         if (!active) return;
-        const loadedEntries = entryRows.map((row: any) => ({
-          ...row,
-          seriesId: row.series_id || undefined,
-          counterpartyId: row.counterparty_id ?? undefined,
-          amount: Number(row.amount),
-          juros: row.juros != null ? Number(row.juros) : 0,
-          paidDate: row.paid_date || undefined,
-          discount: row.discount != null ? Number(row.discount) : undefined,
-          bankId: row.bank_id === undefined ? undefined : row.bank_id,
-          nature: row.expense_nature, purchaseDate: row.purchase_date, cardLast4: row.card_last4, cardKey: row.card_key,
-          cardSourceKey: row.card_source_key ? sourceKeyString(row.card_source_key) : undefined,
-        })) as Entry[];
+        const loadedEntries = entryRows.map(entryFromRow);
         // The new registry has its own migration. Until it is applied, the
         // old production database and existing launches must remain readable.
         let contactRows: Counterparty[] = [];
@@ -4420,18 +4476,7 @@ function App() {
       try {
         const rows = await readAuthenticatedRows<any>("entries", "date.desc");
         if (!cancelled && revisionAtRead === entryEditRevision.current) {
-          setEntries(rows.map((row: any) => ({
-            ...row,
-            seriesId: row.series_id || undefined,
-            counterpartyId: row.counterparty_id ?? undefined,
-            amount: Number(row.amount),
-            juros: row.juros != null ? Number(row.juros) : 0,
-            paidDate: row.paid_date || undefined,
-            discount: row.discount != null ? Number(row.discount) : undefined,
-            bankId: row.bank_id === undefined ? undefined : row.bank_id,
-            nature: row.expense_nature, purchaseDate: row.purchase_date, cardLast4: row.card_last4, cardKey: row.card_key,
-            cardSourceKey: row.card_source_key ? sourceKeyString(row.card_source_key) : undefined,
-          })) as Entry[]);
+          setEntries(rows.map(entryFromRow));
         }
       } catch (error) {
         console.error("Fincore: falha ao atualizar lançamentos", error);
@@ -4860,6 +4905,22 @@ function App() {
       // contact list fails; its name is still visible through the entry.
       console.error("Fincore: falha ao atualizar contatos", error);
     }
+  };
+  // Não repetir um pagamento após conflito: abrir o título atual para conferência.
+  const reviewLatest = async (entry: Entry) => {
+    const { data, error } = await supabase.from("entries").select("*").eq("id", entry.id).maybeSingle();
+    if (error) throw new Error("Não foi possível consultar o lançamento. Verifique sua conexão.");
+    if (!data) throw new Error("Lançamento excluído ou indisponível para seu acesso.");
+    const latest = entryFromRow(data);
+    if ((latest.kind === "receita" && !canManageIncome) || !allowedUnits.some(unit => unit.name === latest.unit))
+      throw new Error("Você não tem permissão para editar este lançamento.");
+    entryEditRevision.current++;
+    setEntries(old => old.map(item => item.id === latest.id ? latest : item));
+    setSettlementEntry(null);
+    setEditScope("one");
+    setEditing(latest);
+    setFormRevision(n => n + 1);
+    setModal(latest.kind);
   };
   const persistSettlement = async (entry: Entry, updated: Entry) => {
     await updateRemoteEntry(entry, updated, true);
@@ -6328,6 +6389,8 @@ function App() {
       )}
       {modal && (<div hidden={scopeDialog?.action === "excluir"}>
         <EntryForm
+          key={formRevision}
+          refresh={() => reviewLatest(editing!)}
           kind={modal}
           categories={categories}
           contacts={contacts}
@@ -6348,6 +6411,7 @@ function App() {
       {settlementEntry && (
         <SettlementDialog
           entry={settlementEntry.source ?? settlementEntry}
+          refresh={() => reviewLatest(settlementEntry.source ?? settlementEntry)}
           payment={settlementEntry.payment}
           today={todayStr}
           banks={banks}
