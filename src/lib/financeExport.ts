@@ -1,5 +1,6 @@
 export type ExportEntry = {
   id: string;
+  dueDate?: string;
   date: string;
   kind: "receita" | "despesa";
   status: "previsto" | "realizado";
@@ -105,7 +106,7 @@ export function filterFinanceEntries(entries: ExportEntry[], criteria: ExportCri
   const now = new Date();
   const today = criteria.today || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   return entries.filter((entry) => {
-    const date = criteria.dateField === "liquidacao" ? entry.paidDate : entry.date;
+    const date = criteria.dateField === "liquidacao" ? entry.paidDate : (entry.dueDate ?? entry.date);
     const amount = effectiveAmount(entry);
     return matchesView(entry, criteria.view || "todos", today) &&
     (!criteria.from || Boolean(date && date >= criteria.from)) &&
@@ -243,7 +244,7 @@ export async function exportFinanceExcel(options: FinanceExport) {
   ];
   for (const entry of sortedEntries(options.entries)) {
     const row = detail.addRow({
-      date: excelDate(entry.date),
+      date: excelDate(entry.dueDate ?? entry.date),
       kind: entry.kind === "receita" ? "Receita" : "Despesa",
       status: entry.status === "realizado" ? "Realizado" : "Previsto",
       unit: entry.unit, account: entry.account, category: entry.category,
@@ -320,9 +321,9 @@ export async function exportFinancePdf(options: FinanceExport) {
     startY: startY + 3,
     head: [["Vencimento", "Tipo", "Situação", "Centro", "Categoria", "Descrição", "Fornecedor / cliente", "Valor", "Total"]],
     body: sortedEntries(options.entries).map((entry) => [
-      displayDate(entry.date), entry.kind === "receita" ? "Receita" : "Despesa",
+      displayDate(entry.dueDate ?? entry.date), entry.kind === "receita" ? "Receita" : "Despesa",
       entry.status === "realizado" ? "Realizado" : "Previsto",
-      entry.unit, entry.category, entry.description, entry.beneficiary || "-",
+      entry.unit, entry.category, entry.dueDate ? entry.description + " · Baixa em " + displayDate(entry.paidDate) : entry.description, entry.beneficiary || "-",
       brl(entry.amount), brl(effectiveAmount(entry)),
     ]),
     theme: "striped", styles: { fontSize: 7, cellPadding: 1.8, overflow: "linebreak" },

@@ -21,6 +21,7 @@ export type CardStatement = {
   sourceType?: "pdf" | "image";
 };
 export type ComparisonEntry = {
+  settlements?: import("./settlements").Payment[];
   id: string; kind?: string; description: string; beneficiary?: string;
   amount: number; date: string; paidDate?: string; unit?: string;
   category?: string; installment?: string; cardLast4?: string;

@@ -22,10 +22,14 @@ import {
   saveRemoteCategory,
   saveRemoteCounterparty,
   saveRemoteEntries,
+  insertPartiallyPaidEntry,
+  updateRemoteEntry,
   setRemoteCounterpartyArchived,
 } from "../lib/bridge";
 import { addMonthsClamped, changedSeriesFields, seriesDueDate } from "../lib/seriesDates";
 import { planSale, type SalePart, type SaleEdit } from "../lib/incomeSchedule";
+import { financialRows, recordPayment, remaining, type Payment, type Difference } from "../lib/settlements";
+import { PaymentFields, PaymentHistory, SettlementDialog } from "./Settlement";
 import { filterEntriesByPeriodAndText, normalizeEntrySearch } from "../lib/entryPeriod";
 import { CountUp, CurrencyInput, Month, fmt, labelMonth, moneyInput, parseMoney } from "./shared";
 import TeamNotesScreen from "./TeamNotes";
@@ -121,6 +125,11 @@ type Entry = {
   cardLast4?: string;
   cardKey?: string;
   cardSourceKey?: string;
+  settlements?: Payment[];
+  settlement_version?: number;
+  source?: Entry;
+  payment?: Payment;
+  dueDate?: string;
 };
 // Valor que efetivamente saiu/entrou: numa despesa já paga, soma os juros e
 // abate o desconto.
@@ -131,8 +140,8 @@ const entryValue = (entry: Entry) =>
     : 0);
 // Dias de atraso entre o pagamento/recebimento e o vencimento.
 const lateDays = (entry: Entry) =>
-  entry.paidDate && entry.paidDate > entry.date
-    ? Math.round((Date.parse(`${entry.paidDate}T12:00:00`) - Date.parse(`${entry.date}T12:00:00`)) / 86400000)
+  entry.paidDate && entry.paidDate > (entry.dueDate ?? entry.date)
+    ? Math.round((Date.parse(`${entry.paidDate}T12:00:00`) - Date.parse(`${entry.dueDate ?? entry.date}T12:00:00`)) / 86400000)
     : 0;
 type Category = {
   id: string;
@@ -447,6 +456,8 @@ function nextRecurringEntries(entries: Entry[], stops: Map<string, string>) {
           ),
           date: dueDate,
           status: "previsto",
+          settlements: undefined, settlement_version: undefined,
+          paidDate: "", juros: 0, discount: 0,
         });
       });
       nextMonth.setMonth(nextMonth.getMonth() + 1);
@@ -517,6 +528,9 @@ function ScopeDialog({
         <p className="mt-2 text-sm text-gray-500">
           {action === "editar" ? "Quais lançamentos deseja alterar?" : entry.seriesId ? "Quais lançamentos deseja excluir?" : "Deseja excluir este lançamento?"}
           {action === "excluir" && <strong className="mt-1 block">{entry.description} · {date.split("-").reverse().join("/")} · {fmt(entry.amount)}</strong>}
+          {action === "excluir" && !!entry.settlements?.length && (
+            <span className="mt-2 block text-red-700">Excluir o lançamento também apaga o histórico de baixas dele. Para corrigir um pagamento, use Reverter na linha da baixa.</span>
+          )}
         </p>
         <div className="mt-6 grid gap-3">
           <button
@@ -1354,10 +1368,11 @@ function EntryForm({
     [notes, setNotes] = useState(editing?.notes ?? ""),
     // Valor efetivamente pago; juros e desconto são calculados a partir dele.
     [paidValue, setPaidValue] = useState(
-      editing && ((editing.juros ?? 0) > 0 || (editing.discount ?? 0) > 0)
+      editing && !editing.settlements?.length && ((editing.juros ?? 0) > 0 || (editing.discount ?? 0) > 0)
         ? String(Math.round((editing.amount + (editing.juros ?? 0) - (editing.discount ?? 0)) * 100) / 100)
         : "",
     ),
+    [difference, setDifference] = useState<Difference>(editing?.discount && editing.status === "previsto" ? "" : "partial"),
     [bankId, setBankId] = useState<string>(editing?.bankId ?? ""),
     [dragging, setDragging] = useState(false),
     [paidDate, setPaidDate] = useState(editing?.paidDate ?? ""),
@@ -1397,23 +1412,27 @@ function EntryForm({
       setSaveError(error instanceof Error ? error.message : "Não foi possível abrir o arquivo.");
     }
   };
-  // O valor pago vale para um único pagamento: aparece em despesas avulsas e
+  // O valor da baixa vale para um único pagamento: aparece em títulos avulsos e
   // ao editar um só mês, mas não ao criar um parcelamento/recorrência nem ao
   // editar "Toda a série" (senão o valor de um mês seria copiado para todos).
   // Editar um lançamento avulso e escolher dividir, parcelar ou recorrente
   // transforma-o numa série nova que substitui o original ao salvar.
-  const standaloneEdit = Boolean(editing && !editing.seriesId && !editing.cardSourceKey);
+  const hasPayments = !!editing?.settlements?.length;
+  const standaloneEdit = Boolean(editing && !editing.seriesId && !editing.cardSourceKey && !hasPayments);
   const converting =
     standaloneEdit && (recurrence || installments > 1 || sameMonthInstallments);
   const saleMode = withDeposit && !editing;
   const operation = kind === "despesa" ? "despesa" : "venda";
-  const showPaidValue =
-    kind === "despesa" && !saleMode &&
+  const singlePayment =
+    !saleMode &&
     (editing && !converting
       ? scope !== "series"
       : !recurrence && installments <= 1 && !sameMonthInstallments);
+  const canRecord = singlePayment && editing?.status !== "realizado";
+  const showPaidValue = singlePayment && !canRecord && !hasPayments && kind === "despesa";
   const paidNumber = parseMoney(paidValue);
   const amountNumber = parseMoney(amount);
+  const paymentBalance = remaining(amountNumber, editing?.settlements);
   const saleToday = new Date().toLocaleDateString("sv-SE");
   const salePlan = saleMode ? planSale(amountNumber, date, entryCount, balanceCount, saleEdits, saleToday, kind) : undefined;
   const saleParts = salePlan?.parts;
@@ -1430,6 +1449,7 @@ function EntryForm({
   // Com o campo oculto na edição, mantém os valores que o lançamento já tinha.
   const finalJuros = showPaidValue ? computedJuros : editing?.juros ?? 0;
   const finalDiscount = showPaidValue ? computedDiscount : editing?.discount ?? 0;
+  const changedDiscount = computedDiscount > 0 && computedDiscount !== editing?.discount;
   const addFiles = async (picked: File[]) => {
     if (!picked.length) return;
     const invalid = picked.find(
@@ -1510,6 +1530,40 @@ function EntryForm({
       setSaveError("Selecione uma categoria antes de salvar.");
       return;
     }
+    if (hasPayments && editing && (v !== editing.amount || kind !== editing.kind || converting)) {
+      setSaveError("Reverta as baixas antes de mudar o valor original ou o tipo.");
+      return;
+    }
+    let settlement: Partial<Entry> = {};
+    if (showPaidValue && paidValue && (!Number.isFinite(paidNumber) || paidNumber <= 0)) {
+      setSaveError("Informe um valor pago maior que zero.");
+      return;
+    }
+    if (changedDiscount && (difference !== "discount" || status !== "realizado")) {
+      setSaveError("Confirme o desconto ou reverta a baixa para registrar um pagamento parcial.");
+      return;
+    }
+    if (canRecord && hasPayments && !paidValue && paidDate) {
+      setSaveError("Informe o valor desta baixa ou limpe a data para editar sem registrar um pagamento.");
+      return;
+    }
+    if (canRecord && paidValue) {
+      try {
+        const paid = recordPayment({
+          kind, amount: v, status: "previsto" as Entry["status"],
+          settlements: editing?.settlements, settlement_version: editing?.settlement_version,
+          paidDate: "", discount: 0, juros: 0, bankId: bankId || null,
+        }, paidNumber, paidDate, saleToday, difference, kind === "despesa" ? bankId : null);
+        settlement = paid;
+      } catch (error) {
+        setSaveError(error instanceof Error ? error.message : "Revise a baixa.");
+        return;
+      }
+    } else if (canRecord && !hasPayments) {
+      settlement = { juros: 0, discount: 0 };
+    } else if (hasPayments) {
+      settlement = { status: editing!.status, paidDate: editing!.paidDate, bankId: editing!.bankId };
+    }
     if (
       contactName &&
       contacts.some(
@@ -1584,6 +1638,7 @@ function EntryForm({
           ...(kind === "despesa"
             ? { discount: finalDiscount, bankId: bankId || null }
             : {}),
+          ...settlement,
         },
         scope,
         sameMonthInstallments ? sameMonthPartsState : undefined,
@@ -1637,13 +1692,13 @@ function EntryForm({
           </button>
         </header>
         <div className="space-y-5 p-6">
-          {allowIncome && !editing?.cardSourceKey && (
+          {allowIncome && !editing?.cardSourceKey && !hasPayments && (
           <div className="grid grid-cols-2 overflow-hidden rounded-xl border text-sm font-medium">
             <button
               type="button"
               onClick={() => {
                 setKind("despesa");
-                if (kind !== "despesa") { setWithDeposit(false); setSaleEdits({}); }
+                if (kind !== "despesa") { setWithDeposit(false); setSaleEdits({}); setPaidValue(""); setDifference("partial"); }
                 setCounterpartyId("");
                 setBeneficiary("");
               }}
@@ -1655,7 +1710,7 @@ function EntryForm({
               type="button"
               onClick={() => {
                 setKind("receita");
-                if (kind !== "receita") { setWithDeposit(false); setSaleEdits({}); }
+                if (kind !== "receita") { setWithDeposit(false); setSaleEdits({}); setPaidValue(""); setDifference("partial"); }
                 setCounterpartyId("");
                 setBeneficiary("");
               }}
@@ -1890,7 +1945,8 @@ function EntryForm({
           <div className="grid gap-4 sm:grid-cols-3">
             <label className="text-xs font-medium">
               {saleMode ? `Valor total da ${operation}` : "Valor"}
-              <CurrencyInput value={amount} onChange={setAmount} />
+              {hasPayments ? <span className="mt-1.5 block rounded-xl border bg-slate-100 p-3 text-sm">{fmt(editing!.amount)}</span>
+                : <CurrencyInput value={amount} onChange={setAmount} />}
             </label>
             {!saleMode && <><label className="text-xs font-medium">
               {kind === "receita" ? "Data prevista" : "Data"}
@@ -1904,27 +1960,39 @@ function EntryForm({
             </label>
             <label className="text-xs font-medium">
               Situação
-              <select
+              {hasPayments || (canRecord && paidValue) ? (
+                <span className="mt-1.5 block rounded-xl border bg-slate-100 p-3 text-sm">
+                  {canRecord && paidValue
+                    ? (!difference ? "A confirmar" : Math.round(paidNumber * 100) < paymentBalance && difference !== "discount" ? "Parcial" : "Realizado")
+                    : status === "realizado" ? "Realizado" : "Parcial"}
+                </span>
+              ) : <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as Entry["status"])}
                 className="mt-1.5 w-full rounded-xl border bg-gray-50 p-3 text-sm font-normal"
               >
                 <option value="previsto">Previsto</option>
                 <option value="realizado">Realizado</option>
-              </select>
+              </select>}
             </label></>}
           </div>
-          {kind === "despesa" && !saleMode && (
+          {hasPayments && <PaymentHistory entry={editing!} banks={banks} />}
+          {canRecord && <div className="grid gap-4 sm:grid-cols-2">
+            <PaymentFields expense={kind === "despesa"} balance={paymentBalance}
+              value={paidValue} setValue={setPaidValue} date={paidDate} setDate={setPaidDate}
+              today={saleToday} difference={difference} setDifference={setDifference} optional />
+          </div>}
+          {kind === "despesa" && !saleMode && (!hasPayments || canRecord) && (
             <div className="grid gap-4 sm:grid-cols-2">
               {showPaidValue && (
                 <label className="text-xs font-medium">
                   Valor pago (R$)
-                  <CurrencyInput value={paidValue} onChange={setPaidValue} required={false} placeholder="Opcional" />
+                  <CurrencyInput value={paidValue} onChange={value => { setPaidValue(value); setDifference(""); }} required={false} placeholder="Opcional" />
                   <span className="mt-1 block font-normal">
                     {computedJuros > 0 ? (
                       <span className="font-medium text-red-600">Juros: {fmt(computedJuros)}</span>
                     ) : computedDiscount > 0 ? (
-                      <span className="font-medium text-emerald-700">Juros R$ 0,00 · Desconto: {fmt(computedDiscount)}</span>
+                      <span className="font-medium text-emerald-700">Diferença: {fmt(computedDiscount)}</span>
                     ) : Number.isFinite(paidNumber) ? (
                       <span className="text-slate-500">Pago sem juros nem desconto.</span>
                     ) : (
@@ -1933,7 +2001,11 @@ function EntryForm({
                   </span>
                 </label>
               )}
-              <label className="text-xs font-medium">
+              {changedDiscount && <label className="col-span-full text-xs text-slate-700">
+                <input type="checkbox" checked={difference === "discount"} onChange={e => setDifference(e.target.checked ? "discount" : "")} /> Confirmar desconto de {fmt(computedDiscount)}
+                <span className="mt-1 block">Se foi um pagamento parcial, reverta a baixa anterior e registre o valor em Baixar.</span>
+              </label>}
+              {!canRecord && <label className="text-xs font-medium">
                 Data do pagamento
                 <input
                   type="date"
@@ -1942,7 +2014,7 @@ function EntryForm({
                   className="mt-1.5 w-full rounded-xl border bg-gray-50 p-3 text-sm font-normal"
                 />
                 <span className="mt-1 block font-normal text-slate-400">Mede o atraso em relação ao vencimento (campo Data).</span>
-              </label>
+              </label>}
               <label className="text-xs font-medium">
                 Banco que pagou
                 <select
@@ -1963,7 +2035,7 @@ function EntryForm({
               </label>
             </div>
           )}
-          {kind === "receita" && !saleMode && (
+          {kind === "receita" && !saleMode && !canRecord && !hasPayments && (
             <label className="block text-xs font-medium">
               Data recebida
               <input
@@ -2045,7 +2117,7 @@ function EntryForm({
               <input
                 type="checkbox"
                 checked={recurrence}
-                disabled={Boolean(editing?.cardSourceKey)}
+                disabled={Boolean(editing?.cardSourceKey) || hasPayments}
                 onChange={(e) => {
                   setRecurrence(e.target.checked);
                   if (e.target.checked) setInstallments(1);
@@ -2743,7 +2815,7 @@ function Entries({
           : { label: x.kind === "despesa" ? "A pagar" : "A receber", tone: "bg-[#E1F3FE] text-[#1F6C9F]" };
   const hasDetails = (x: Entry) =>
     Boolean(
-      x.notes || bankName(x.bankId) ||
+      x.notes || x.source || bankName(x.bankId) ||
         (x.juros ?? 0) > 0 || (x.discount ?? 0) > 0,
     );
   if (!entries.length)
@@ -2782,7 +2854,7 @@ function Entries({
         <thead>
           <tr>
             <th className={`${th} w-8`} aria-label="Detalhes" />
-            <th className={th}>Vencimento</th>
+            <th className={th}>Data</th>
             <th className={th}>Descrição · Fornecedor / cliente</th>
             <th className={th}>PIX · Arquivos</th>
             <th className={th}>Categoria · Centro</th>
@@ -2793,6 +2865,7 @@ function Entries({
         </thead>
         <tbody>
           {sorted.map((x, index) => {
+            const original = x.source ?? x;
             const canChange = !(readOnlyIncome && x.kind === "receita");
             const c = categories.find(
               (v) => v.name === x.category && v.unit === x.unit && v.kind === x.kind,
@@ -2809,10 +2882,10 @@ function Entries({
                   onClick={(event) => {
                     // Botões e anexos dentro da linha mantêm a própria ação.
                     if (!open || !canChange || (event.target as HTMLElement).closest("button, a, input, label")) return;
-                    open(x);
+                    open(original);
                   }}
                   onKeyDown={(event) => {
-                    if (open && canChange && event.key === "Enter" && event.target === event.currentTarget) open(x);
+                    if (open && canChange && event.key === "Enter" && event.target === event.currentTarget) open(original);
                   }}
                   className={`${zebra} border-b border-slate-100 transition-colors duration-100 ${open && canChange ? "cursor-pointer hover:bg-sky-50/70 focus-visible:bg-sky-50 focus-visible:outline-none" : ""}`}
                 >
@@ -2831,6 +2904,7 @@ function Entries({
                   </td>
                   <td className={`${td} tabular-nums ${s.label === "Vencido" ? "text-[#9F2F2D]" : "text-slate-600"}`}>
                     {day(x.date)}
+                    {x.payment && <small className="block text-slate-500">Baixa</small>}
                   </td>
                   <td className="max-w-0 px-2.5 py-2 align-middle">
                     <div className="flex items-center gap-1.5">
@@ -2897,9 +2971,9 @@ function Entries({
                   </td>
                   <td className={td}>
                     <span className={`inline-flex whitespace-nowrap rounded-full px-2 py-0.5 text-[12.5px] font-medium ${s.tone}`}>
-                      {s.label}
+                      {x.source && !x.payment ? (s.label === "Vencido" ? "Parcial · vencido" : "Parcial") : s.label}
                     </span>
-                    {x.paidDate && (
+                    {x.paidDate && !x.payment && (
                       <span
                         className="ml-1 text-[12.5px] text-slate-500"
                         title={`${x.kind === "despesa" ? "Pago" : "Recebido"} em ${day(x.paidDate)}${lateDays(x) > 0 ? ` · ${lateDays(x)} dia(s) de atraso` : ""}`}
@@ -2911,6 +2985,7 @@ function Entries({
                   </td>
                   <td translate="no" className={`${td} whitespace-nowrap text-right tabular-nums ${x.kind === "receita" ? "text-[#346538]" : "text-[#14213d]"}`}>
                     <span key={`${x.kind}:${entryValue(x)}`}>{`${x.kind === "receita" ? "+" : "−"} ${fmt(entryValue(x))}`}</span>
+                    {x.source && <small className="block text-[11px] text-slate-500">de {fmt(original.amount)}</small>}
                   </td>
                   <td className={`${td} whitespace-nowrap text-right`}>
                     {canChange && (
@@ -2925,22 +3000,22 @@ function Entries({
                         </button>
                         <button
                           type="button"
-                          onClick={() => edit(x)}
+                          onClick={() => edit(original)}
                           aria-label="Editar lançamento"
                           title="Editar"
                           className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                         >
                           <Pencil className="h-4 w-4" />
                         </button>
-                        <button
+                        {!x.payment && <button
                           type="button"
-                          onClick={() => remove(x)}
+                          onClick={() => remove(original)}
                           aria-label="Excluir lançamento"
                           title="Excluir"
                           className="ml-1 inline-flex h-10 w-10 items-center justify-center rounded-lg border border-red-200 bg-red-50 text-red-700 hover:border-red-400 hover:bg-red-100 focus-visible:ring-2 focus-visible:ring-red-600"
                         >
                           <Trash2 aria-hidden="true" className="h-5 w-5" strokeWidth={2.25} />
-                        </button>
+                        </button>}
                       </div>
                     )}
                   </td>
@@ -2951,6 +3026,10 @@ function Entries({
                     <td colSpan={7} className="px-2.5 pb-2.5 pt-0.5">
                       <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-md bg-slate-50 px-3 py-2.5 text-[13.5px] text-slate-600">
                         <span>{entryScheduleLabel(x)}</span>
+                        {x.source && <div className="basis-full">
+                          <p className="mb-1">Vencimento: {day(original.date)}</p>
+                          <PaymentHistory entry={original} banks={banks} />
+                        </div>}
                         {bankName(x.bankId) && <span>Banco: <b className="text-slate-800">{bankName(x.bankId)}</b></span>}
                         {((x.juros ?? 0) > 0 || (x.discount ?? 0) > 0) && (
                           <span>
@@ -2978,7 +3057,9 @@ function Entries({
           <tr className="sticky bottom-0 bg-[#f7fafd] text-[13.5px] shadow-[inset_0_1px_0_#e3ebf3]">
             <td />
             <td colSpan={5} className="px-2.5 py-2 text-slate-500">
-              {sorted.length} {sorted.length === 1 ? "lançamento" : "lançamentos"}
+              {sorted.length} {sorted.some(x => x.source)
+                ? (sorted.length === 1 ? "movimento" : "movimentos")
+                : (sorted.length === 1 ? "lançamento" : "lançamentos")}
             </td>
             <td className="whitespace-nowrap px-2.5 py-2 text-right font-medium tabular-nums">
               {totals.receita > 0 && <div className="text-[#346538]">+ {fmt(totals.receita)}</div>}
@@ -3532,7 +3613,7 @@ function Reports({
   const incomeDetails = categoryDetails.filter((item) => item.kind === "receita");
   const largestExpenses = filtered
     .filter((entry) => entry.kind === "despesa")
-    .sort((a, b) => b.amount - a.amount)
+    .sort((a, b) => entryValue(b) - entryValue(a))
     .slice(0, 8);
   // Juros e atraso: só despesas já pagas.
   const paidExpenses = filtered.filter((entry) => entry.kind === "despesa" && entry.status === "realizado");
@@ -3909,7 +3990,7 @@ function Reports({
                   <p className="truncate text-xs text-slate-400">{entry.category} · {entry.unit} · {dateLabel(entry.date)}</p>
                   <p className="text-[11px] text-slate-400">{entry.status === "realizado" ? "Pago" : entry.date < todayKey ? "Vencido" : "A pagar"}{entry.installment ? ` · Parcela ${entry.installment}` : entry.recurrence === "mensal" ? " · Recorrente" : ""}</p>
                 </div>
-                <b className="shrink-0 text-sm text-red-600">{fmt(entry.amount)}</b>
+                <b className="shrink-0 text-sm text-red-600">{fmt(entryValue(entry))}</b>
               </button>
             ))}
             {!largestExpenses.length && <p className="py-5 text-sm text-slate-400">Sem despesas no período.</p>}
@@ -4003,7 +4084,7 @@ function Reports({
                     </p>
                     <p className="truncate text-[11px] text-slate-400">
                       <b className="text-xs font-semibold text-slate-800">
-                        {entry.kind === "receita" && "Data prevista: "}{dateLabel(entry.date)}
+                        {entry.payment ? "Baixa: " : entry.kind === "receita" && "Data prevista: "}{dateLabel(entry.date)}
                       </b> · {entry.unit} · {entry.category}
                     </p>
                     {entry.beneficiary?.trim() && (
@@ -4090,15 +4171,13 @@ function App() {
     [deletingCategory, setDeletingCategory] = useState<Category | null>(null),
     [editing, setEditing] = useState<Entry | null>(null),
     [settlementEntry, setSettlementEntry] = useState<Entry | null>(null),
-    [settlementDate, setSettlementDate] = useState(""),
-    [settlementSaving, setSettlementSaving] = useState(false),
-    [settlementError, setSettlementError] = useState(""),
     [scopeDialog, setScopeDialog] = useState<{
       entry: Entry;
       action: "editar" | "excluir";
     } | null>(null),
     [editScope, setEditScope] = useState<"one" | "series">("one"),
     [entries, setEntries] = useState<Entry[]>([]),
+    movements = useMemo(() => financialRows(entries), [entries]),
     [savedContacts, setSavedContacts] = useState<Counterparty[]>([]),
     [contactsTableReady, setContactsTableReady] = useState(false),
     [banks, setBanks] = useState<Bank[]>([]),
@@ -4641,7 +4720,7 @@ function App() {
       ? centers
       : centers.filter((unit) => currentUser.units.includes(unit.name));
   const balance = (name: string) =>
-      entries
+      movements
         .filter((x) => x.account === name && x.status === "realizado")
         .reduce((s, x) => s + (x.kind === "receita" ? entryValue(x) : -entryValue(x)), 0),
     addAccount = async () => {
@@ -4688,8 +4767,8 @@ function App() {
       setEntries((old) => [adjustment, ...old]);
     };
   const key = month.toISOString().slice(0, 7),
-    today = new Date().toISOString().slice(0, 10),
-    visible = entries.filter(
+    today = new Date().toLocaleDateString("sv-SE"),
+    visible = movements.filter(
       (x) =>
         currentUser.role === "master" || currentUser.units.includes(x.unit),
     ),
@@ -4782,16 +4861,10 @@ function App() {
       console.error("Fincore: falha ao atualizar contatos", error);
     }
   };
-  const persistSettlement = async (entry: Entry, effectiveDate?: string) => {
-    const becomingRealized = entry.status !== "realizado";
-    const updated: Entry = {
-      ...entry,
-      status: becomingRealized ? "realizado" : "previsto",
-      // Envia string vazia para limpar paid_date no banco ao reverter a baixa.
-      paidDate: becomingRealized ? effectiveDate || entry.paidDate || todayStr : "",
-    };
-    await saveRemoteEntries([updated]);
-    setEntries((old) => old.map((item) => (item.id === entry.id ? updated : item)));
+  const persistSettlement = async (entry: Entry, updated: Entry) => {
+    await updateRemoteEntry(entry, updated, true);
+    entryEditRevision.current++;
+    setEntries(old => old.map(item => item.id === entry.id ? updated : item));
   };
   const save = async (
       data: Omit<Entry, "id">,
@@ -4826,8 +4899,12 @@ function App() {
           "date",
           "installment",
           // Cada parcela tem sua própria data efetiva de pagamento ou recebimento.
-          "paidDate",
+          "paidDate", "settlements", "settlement_version", "juros", "discount",
         ]);
+        if (isWholeSeries && occurrences.some(x => x.settlements?.length) &&
+            (seriesChanges.amount !== undefined || seriesChanges.kind !== undefined || seriesChanges.status !== undefined)) {
+          throw new Error("A série tem baixas parciais. Altere o valor, tipo ou situação somente no mês desejado, sem afetar o histórico.");
+        }
         const updated = entries.map((x) =>
           (
             isWholeSeries
@@ -4849,7 +4926,9 @@ function App() {
         const changed = updated.filter((x) =>
           isWholeSeries ? x.seriesId === editing.seriesId : x.id === editing.id,
         );
-        await saveRemoteEntries(changed);
+        if (!changed.length) throw new Error("Lançamento não encontrado. Atualize a página.");
+        if (isWholeSeries) await saveRemoteEntries(changed);
+        else await updateRemoteEntry(editing, changed[0]);
         entryEditRevision.current++;
         const savedById = new Map(changed.map(entry => [entry.id, entry] as const));
         setEntries(latest => latest.map(entry => savedById.get(entry.id) ?? entry));
@@ -4943,19 +5022,23 @@ function App() {
             data.installments > 1 ? `${i + 1}/${data.installments}` : undefined,
         };
       });
-      await saveRemoteEntries(created);
+      if (created.length === 1 && created[0].settlements?.length) await insertPartiallyPaidEntry(created[0]);
+      else await saveRemoteEntries(created);
+      entryEditRevision.current++;
       setEntries((old) => [...created, ...old]);
       await finishReplacing();
       void refreshContacts();
     },
     settle = async (x: Entry) => {
-      if (x.status === "previsto") {
+      if (x.status === "previsto" || x.payment) {
         setSettlementEntry(x);
-        setSettlementDate(todayStr);
-        setSettlementError("");
         return;
       }
-      await persistSettlement(x);
+      try {
+        await persistSettlement(x, { ...x, status: "previsto", paidDate: "" });
+      } catch (error) {
+        window.alert(error instanceof Error ? error.message : "Não foi possível reverter a baixa.");
+      }
     },
     requestDelete = (entry: Entry) => setScopeDialog({ entry, action: "excluir" }),
     finishDelete = () => { setEditing(null); setModal(null); },
@@ -5103,23 +5186,6 @@ function App() {
       { id: "relatorios", text: "Relatórios", Icon: BarChart3 },
       { id: "usuarios", text: "Usuários", Icon: Menu },
     ];
-  const confirmSettlement = async () => {
-    if (!settlementEntry || settlementSaving) return;
-    if (!settlementDate || settlementDate > todayStr) {
-      setSettlementError(`Informe uma data de ${settlementEntry.kind === "despesa" ? "pagamento" : "recebimento"} válida, até hoje.`);
-      return;
-    }
-    setSettlementSaving(true);
-    setSettlementError("");
-    try {
-      await persistSettlement(settlementEntry, settlementDate);
-      setSettlementEntry(null);
-    } catch (error) {
-      setSettlementError(error instanceof Error ? error.message : "Não foi possível confirmar a baixa.");
-    } finally {
-      setSettlementSaving(false);
-    }
-  };
   return (
     <div className="fc-backdrop flex h-screen overflow-hidden">
       {screenAllowed("lancamentos") && allowedUnits.length > 0 &&
@@ -5800,11 +5866,7 @@ function App() {
             <TeamNotesScreen />
           ) : screen === "relatorios" ? (
             <Reports
-              entries={entries.filter(
-                (entry) =>
-                  currentUser.role === "master" ||
-                  currentUser.units.includes(entry.unit),
-              )}
+              entries={visible}
               accounts={accounts}
               allowedUnits={allowedUnits}
               categories={categories}
@@ -6284,62 +6346,14 @@ function App() {
         />
       </div>)}{" "}
       {settlementEntry && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4">
-          <form
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="settlement-dialog-title"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void confirmSettlement();
-            }}
-            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"
-          >
-            <h2 id="settlement-dialog-title" className="text-xl font-medium text-slate-900">
-              Confirmar {settlementEntry.kind === "despesa" ? "pagamento" : "recebimento"}
-            </h2>
-            <p className="mt-2 text-sm text-slate-600">
-              Confira a data em que {settlementEntry.kind === "despesa" ? "pagou" : "recebeu"} <strong>{settlementEntry.description}</strong> antes de dar baixa.
-            </p>
-            <p className="mt-3 text-sm text-slate-600">
-              Data prevista: <strong>{new Date(`${settlementEntry.date}T12:00:00`).toLocaleDateString("pt-BR")}</strong>
-            </p>
-            <label htmlFor="settlement-date" className="mt-5 block text-sm font-semibold text-slate-800">
-              Data {settlementEntry.kind === "despesa" ? "do pagamento" : "do recebimento"}
-            </label>
-            <input
-              id="settlement-date"
-              type="date"
-              required
-              max={todayStr}
-              value={settlementDate}
-              onChange={(event) => {
-                setSettlementDate(event.target.value);
-                setSettlementError("");
-              }}
-              className="mt-2 w-full rounded-xl border border-slate-300 px-4 py-3 text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
-              autoFocus
-            />
-            {settlementError && <p role="alert" className="mt-2 text-sm text-red-600">{settlementError}</p>}
-            <div className="mt-6 flex justify-end gap-3">
-              <button
-                type="button"
-                disabled={settlementSaving}
-                onClick={() => setSettlementEntry(null)}
-                className="rounded-xl border border-slate-300 px-4 py-2.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={settlementSaving}
-                className="rounded-xl bg-blue-600 px-4 py-2.5 font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {settlementSaving ? "Salvando..." : "Confirmar baixa"}
-              </button>
-            </div>
-          </form>
-        </div>
+        <SettlementDialog
+          entry={settlementEntry.source ?? settlementEntry}
+          payment={settlementEntry.payment}
+          today={todayStr}
+          banks={banks}
+          save={updated => persistSettlement(settlementEntry.source ?? settlementEntry, updated)}
+          close={() => setSettlementEntry(null)}
+        />
       )}
       {scopeDialog && (
         <ScopeDialog

@@ -49,7 +49,7 @@ export function buildStatementImportPlan(statement: CardStatement, decisions: Re
   if (payment.state === "paid") for (const item of alreadyApplied.filter(item => item.status === "created")) {
     const entry = entries?.find(e => e.id === item.entryId);
     if (entry?.status !== "previsto") continue;
-    if (Math.round(entry.amount * 100) !== item.netCents || entry.unit !== item.costCenter || entry.category !== item.category) blockers.push(`O lançamento ${entry.description} foi alterado. Revise a baixa antes de confirmar o pagamento da fatura.`);
+    if (entry.settlements?.length || Math.round(entry.amount * 100) !== item.netCents || entry.unit !== item.costCenter || entry.category !== item.category) blockers.push(`O lançamento ${entry.description} foi alterado. Revise a baixa antes de confirmar o pagamento da fatura.`);
     else settlements.push(entry);
   }
   const items: ImportPlanItem[] = [];

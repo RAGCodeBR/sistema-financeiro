@@ -11,6 +11,10 @@ type RemoteError = {
 };
 
 function writeError(error: RemoteError) {
+  if (error.code === "PGRST116")
+    return new Error("Este lançamento mudou ou não está mais disponível. Atualize a página e confira as baixas antes de tentar novamente.");
+  if ((error.code === "PGRST204" || error.code === "42703") && error.message?.includes("settlement"))
+    return new Error("As baixas parciais ainda não estão habilitadas neste banco. Nenhum valor foi alterado.");
   if (error.code === "23505")
     return new Error(
       "Já existe uma categoria com este nome, tipo e centro de custo.",
@@ -48,6 +52,7 @@ async function withFreshSession<T>(write: () => PromiseLike<{ data: T; error: an
 }
 
 function entryRow(entry: any) {
+  if (entry.source || entry.payment) throw new Error("Selecione o lançamento original para salvar.");
   return {
     id: entry.id,
     series_id: uuid(entry.seriesId) ? entry.seriesId : null,
@@ -144,6 +149,33 @@ export async function saveRemoteEntries(entries: any[]) {
   await withFreshSession(() =>
     supabase.from("entries").upsert(valid.map(entryRow)),
   );
+}
+
+export async function insertPartiallyPaidEntry(entry: any) {
+  if (!uuid(entry.id) || !entry.settlements?.length || entry.seriesId)
+    throw new Error("Baixa inicial inválida.");
+  await withFreshSession(() => supabase.from("entries").insert({
+    ...entryRow(entry), settlements: entry.settlements, settlement_version: entry.settlement_version,
+  }));
+}
+
+/** Compare-and-set: duas abas não podem quitar o mesmo saldo em paralelo. */
+export async function updateRemoteEntry(original: any, updated: any, paymentOnly = false) {
+  if (!uuid(original.id) || original.id !== updated.id) throw new Error("Lançamento inválido.");
+  const row = entryRow(updated);
+  const changed = updated.settlement_version !== original.settlement_version;
+  const fields = paymentOnly
+    ? { status: row.status, paid_date: row.paid_date, juros: row.juros, discount: row.discount, bank_id: row.bank_id }
+    : row;
+  await withFreshSession(() => {
+    let query = supabase.from("entries").update({
+      ...fields, ...(changed ? { settlements: updated.settlements, settlement_version: updated.settlement_version } : {}),
+    }).eq("id", original.id).eq("status", original.status).eq("kind", original.kind)
+      .eq("unit", original.unit).eq("amount", original.amount).eq("date", original.date);
+    if (changed || original.settlement_version != null)
+      query = query.eq("settlement_version", original.settlement_version ?? 0);
+    return query.select("id").single();
+  });
 }
 
 export async function saveRemoteCategory(category: any) {
