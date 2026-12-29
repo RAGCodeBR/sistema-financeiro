@@ -33,7 +33,7 @@ export function getStatementPayment(s: CardStatement): StatementPayment {
   if (balanced && s.invoiceTotalCents === 0 && s.computedCurrentCents > 0 && s.previousBalanceCents! + s.computedCurrentCents > 0 && paymentSum === s.paymentsTotalCents && -paymentSum >= s.previousBalanceCents! + s.computedCurrentCents && payments.length) {
     return { state: "paid", entryStatus: "realizado", paidDate: payments.map(t => t.date).sort().at(-1)!, explanation: "Pagamento identificado: saldo anterior, pagamentos detalhados e movimentações fecham com total a pagar de R$ 0,00." };
   }
-  if (s.invoiceTotalCents !== null && s.invoiceTotalCents > 0) return { state: "open", entryStatus: "previsto", paidDate: "", explanation: "A fatura apresenta valor a pagar. As despesas serão criadas como previstas, no vencimento identificado; o PDF não confirma um pagamento posterior à sua emissão." };
+  if (s.invoiceTotalCents !== null && s.invoiceTotalCents > 0) return { state: "open", entryStatus: "previsto", paidDate: "", explanation: "A fatura apresenta valor a pagar. As despesas serão criadas como previstas no vencimento informado." };
   return { state: "unknown", entryStatus: "previsto", paidDate: "", explanation: "O documento não comprova a quitação integral. As despesas permanecem previstas; nenhum pagamento será presumido pela data de vencimento." };
 }
 
@@ -42,7 +42,7 @@ export function buildStatementImportPlan(statement: CardStatement, decisions: Re
   const appliedByKey = new Map(applied.map(a => [a.sourceKey, a]));
   const alreadyApplied = current.flatMap(t => appliedByKey.has(t.sourceKey!) ? [appliedByKey.get(t.sourceKey!)!] : []);
   const matches = reconcileStatement(current, entries), blockers = [...s.warnings];
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.dueDate) || !/^\d{4}$/.test(s.cardLast4)) blockers.push("Vencimento ou cartão não identificados no PDF.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.dueDate) || !/^\d{4}$/.test(s.cardLast4)) blockers.push("Confira o vencimento da fatura e o final do cartão.");
   if (!s.fingerprint || entries === null) blockers.push("Carregue a base de lançamentos antes de confirmar a criação.");
   if (alreadyApplied.some(item => item.status !== "offset" && !item.entryId)) blockers.push("Um lançamento desta fatura foi removido. Revise o histórico antes de reimportar.");
   const settlements: ComparisonEntry[] = [];

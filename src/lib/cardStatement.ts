@@ -18,7 +18,7 @@ export type CardStatement = {
   bankName?: string; cardLabel?: string;
   readingMethod?: "validated" | "assisted" | "ocr";
   reviewedExtraction?: boolean;
-  sourceType?: "pdf" | "image";
+  sourceType?: "pdf" | "image" | "xlsx";
 };
 export type ComparisonEntry = {
   settlements?: import("./settlements").Payment[];

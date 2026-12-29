@@ -3,20 +3,34 @@ import { identifyStatement } from "./cardImport";
 import { genericStatement } from "./genericStatement";
 import { abortableReading, checkReadingAbort, statementOcr, type ReadingProgress } from "./statementOcr";
 
-export type StatementDocument = { statement: CardStatement; requiresReview: boolean; extractedText: string; observations: string[]; blockingReason?: string; sourceType: "pdf" | "image" };
+export type StatementDocument = { statement: CardStatement; requiresReview: boolean; extractedText: string; observations: string[]; blockingReason?: string; sourceType: NonNullable<CardStatement["sourceType"]> };
 type ReadOptions = { signal?: AbortSignal; onProgress?: ReadingProgress; cachedStatements?: CardStatement[] };
 export async function readStatementDocument(file: File, options: ReadOptions = {}): Promise<StatementDocument> {
   const { signal, onProgress } = options;
-  if (file.size > 25 * 1024 * 1024) throw new Error("Envie um PDF ou imagem de até 25 MB.");
+  if (file.size > 25 * 1024 * 1024) throw new Error("Envie um PDF, uma imagem ou um Excel de até 25 MB.");
   const bytes = await file.arrayBuffer(), header = new Uint8Array(bytes.slice(0, 16));
   checkReadingAbort(signal);
   const pdf = new TextDecoder().decode(header.slice(0, 5)) === "%PDF-";
   const image = (header[0] === 137 && new TextDecoder().decode(header.slice(1, 4)) === "PNG") || (header[0] === 255 && header[1] === 216 && header[2] === 255) || (new TextDecoder().decode(header.slice(0, 4)) === "RIFF" && new TextDecoder().decode(header.slice(8, 12)) === "WEBP");
-  if (!pdf && !image) throw new Error("Formato não suportado. Envie PDF, PNG, JPG ou WebP. Para fotos HEIC, exporte uma cópia em JPG.");
+  const xlsx = /\.xlsx$/i.test(file.name);
+  if (xlsx && !(header[0] === 0x50 && header[1] === 0x4b && header[2] === 3 && header[3] === 4))
+    throw new Error("Não foi possível abrir a planilha. Salve uma cópia em .xlsx sem senha e tente novamente.");
+  if (!pdf && !image && !xlsx) throw new Error("Formato não suportado. Envie XLSX, PDF, PNG, JPG ou WebP. Para fotos HEIC, exporte uma cópia em JPG.");
+  const sourceType = xlsx ? "xlsx" : pdf ? "pdf" : "image";
   const hash = await crypto.subtle.digest("SHA-256", bytes);
   const fingerprint = [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, "0")).join("");
   const cached = options.cachedStatements?.find(s => s.fingerprint === fingerprint);
-  if (cached) return { statement: cached, requiresReview: false, extractedText: "", observations: [], sourceType: pdf ? "pdf" : "image" };
+  if (cached) return { statement: cached, requiresReview: false, extractedText: "", observations: [], sourceType: cached.sourceType || sourceType };
+  if (xlsx) {
+    onProgress?.({ message: "Lendo movimentações da planilha…" });
+    const { readStatementExcel } = await import("./readStatementExcel");
+    const document = await abortableReading(readStatementExcel(bytes, file.name, fingerprint), signal);
+    checkReadingAbort(signal);
+    return {
+      ...document, sourceType, requiresReview: true,
+      observations: ["Confira as linhas e complete o banco, o final do cartão e o vencimento se a planilha não informar esses dados."],
+    };
+  }
   const pages: PdfPage[] = [];
   let usedOcr = false, ocrPages = 0, ocr: Awaited<ReturnType<typeof statementOcr>> | undefined;
   async function recognize(canvas: HTMLCanvasElement, page: number) {
@@ -75,7 +89,7 @@ export async function readStatementDocument(file: File, options: ReadOptions = {
     const requiresReview = !parsed || usedOcr || Boolean(parsed.warnings.length) || Boolean(blockingReason);
     parsed ||= genericStatement(pages, file.name, fingerprint);
     parsed.readingMethod = usedOcr ? "ocr" : requiresReview ? "assisted" : "validated";
-    parsed.sourceType = pdf ? "pdf" : "image";
-    return { statement: requiresReview ? parsed : identifyStatement(parsed), requiresReview, extractedText, blockingReason, sourceType: pdf ? "pdf" : "image", observations: [...parsed.warnings, ...(usedOcr ? ["Texto reconhecido por imagem. Confira números, datas, parcelas e todas as páginas com o original."] : requiresReview ? ["Este modelo ainda não tem leitor específico validado. Confira todos os dados extraídos antes de importar."] : [])] };
+    parsed.sourceType = sourceType;
+    return { statement: requiresReview ? parsed : identifyStatement(parsed), requiresReview, extractedText, blockingReason, sourceType, observations: [...parsed.warnings, ...(usedOcr ? ["Texto reconhecido por imagem. Confira números, datas, parcelas e todas as páginas com o original."] : requiresReview ? ["Este modelo ainda não tem leitor específico validado. Confira todos os dados extraídos antes de importar."] : [])] };
   } finally { await ocr?.close(); }
 }
