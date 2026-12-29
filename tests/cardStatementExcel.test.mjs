@@ -3,12 +3,13 @@ import { test } from "node:test";
 import ExcelJS from "exceljs";
 import { readStatementExcel } from "../src/lib/readStatementExcel.ts";
 import { validateAssistedStatement } from "../src/lib/genericStatement.ts";
-import { buildStatementImportPlan } from "../src/lib/cardImport.ts";
+import { buildStatementImportPlan, statementCardKey } from "../src/lib/cardImport.ts";
 
 const fingerprint = "b".repeat(64);
 async function read(workbook) {
   const bytes = await workbook.xlsx.writeBuffer();
-  return readStatementExcel(bytes, "movimentacoes.xlsx", fingerprint);
+  const [document] = await readStatementExcel(bytes, "movimentacoes.xlsx", fingerprint);
+  return document;
 }
 
 test("Excel transactions enter the card review with correct dates, cents and charges", async () => {
@@ -140,4 +141,48 @@ test("a partial row or a second transaction tab cannot be silently imported", as
     ["20/11/2026", "Loja", 20],
   ]);
   await assert.rejects(() => read(workbook), /mais de uma aba/);
+});
+
+test("card classification workbooks separate cards and use summary centers only as suggestions", async () => {
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet("Classificar").addRows([
+    ["Nome na fatura", "Valor", "PF ou PJ", "Sugestão", "Data", "Cartão", "Centro", "Categoria", "Parcela", "Observação"],
+    ["Compra de material", 32, "PJ", "PF", "04/12/2026", "Itaú final 0001", "", "Materiais", "2 de 12", "Conferir"],
+    ["Compra pessoal", 20, "PF", "PJ", "04/12/2026", "Nubank PF", "", "Alimentação"],
+    ["Compra da empresa", 40, "PJ", "PF", "05/12/2026", "Nubank PJ", "Marketing", "Software"],
+  ]);
+  workbook.addWorksheet("Resumo").addRows([
+    ["Situação das faturas"],
+    ["Cartão", "Valor da fatura", "Vencimento", "Situação"],
+    ["Itaú final 0001", 32, "15/12/2026", "Paga"],
+    ["Nubank PF", 20, "28/12/2026", "Paga"],
+    ["Nubank PJ", 40, "28/12/2026", "Vencida"],
+  ]);
+  workbook.addWorksheet("Lançar no Fincore").addRows([
+    ["Descrição", "Total (R$)", "Tipo", "Centro", "O que fazer"],
+    ["Fatura Itaú final 0001 - parte da empresa", 32, "Despesa", "Consultoria", "Novo"],
+    ["Fatura Nubank PF - parte pessoal", 20, "Despesa", "Pessoa Física", "Novo"],
+    ["Fatura Nubank PJ - parte da empresa", 40, "Despesa", "Consultoria", "Novo"],
+    ["Outra despesa", 200, "Despesa", "Consultoria", "Dar baixa"],
+  ]);
+  const bytes = await workbook.xlsx.writeBuffer();
+  const documents = await readStatementExcel(bytes, "classificacao.xlsx", fingerprint);
+  const statements = documents.map(({ statement }) => validateAssistedStatement({
+    ...statement,
+    reviewedExtraction: true,
+  }));
+  assert.equal(new Set(statements.map(s => s.fingerprint)).size, 3);
+  assert.equal(new Set(statements.map(statementCardKey)).size, 3);
+  assert.deepEqual(statements.map(s => s.cardLast4), ["0001", "", ""]);
+  assert.deepEqual(statements.map(s => s.dueDate), ["2026-12-15", "2026-12-28", "2026-12-28"]);
+  assert.deepEqual(statements.map(s => s.transactions[0].excelClassification), [
+    { nature: "PJ", costCenter: "Consultoria", category: "Materiais", note: "Conferir" },
+    { nature: "PF", costCenter: "Pessoa Física", category: "Alimentação", note: "" },
+    { nature: "PJ", costCenter: "Marketing", category: "Software", note: "" },
+  ]);
+  assert.equal(statements[0].transactions[0].installment, "02/12");
+  assert.equal(buildStatementImportPlan(statements[0], {}, []).payment.state, "unknown");
+  const draft = buildStatementImportPlan(statements[1], {}, []);
+  assert.match(draft.blockers.join(" "), /final do cartão/);
+  assert.equal(draft.newEntries.length, 0);
 });

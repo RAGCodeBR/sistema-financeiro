@@ -58,7 +58,8 @@ export function validateAssistedStatement(input: CardStatement): CardStatement {
   if (!input.reviewedExtraction) throw new Error("Confirme que conferiu os dados e todos os itens com o documento original.");
   if (!input.bankCode || !/^[a-z0-9-]{2,40}$/.test(input.bankCode)) throw new Error("Identifique o banco antes de continuar.");
   if (!statementBanks.some(bank => bank.code === input.bankCode) && !input.bankName?.trim()) throw new Error("Informe o nome do banco para identificar este cartão.");
-  if (!/^\d{4}$/.test(input.cardLast4)) throw new Error("Informe os quatro últimos números do cartão.");
+  const namedExcelCard = input.sourceType === "xlsx" && Boolean(input.excelCardReference) && !input.cardLast4 && !input.maskedCardNumber;
+  if (!namedExcelCard && !/^\d{4}$/.test(input.cardLast4)) throw new Error("Informe os quatro últimos números do cartão.");
   const dueDate = statementDate(input.dueDate);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.dueDate)) throw new Error("Confira o vencimento da fatura.");
   if (input.maskedCardNumber && (!/^(?:\d{4}|\d{4}X{4,16}\d{4})$/.test(input.maskedCardNumber) || !input.maskedCardNumber.endsWith(input.cardLast4))) throw new Error("Use apenas a identificação mascarada, terminando com o final informado. Não informe o número completo do cartão.");

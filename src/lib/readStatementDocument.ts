@@ -4,8 +4,9 @@ import { genericStatement } from "./genericStatement";
 import { abortableReading, checkReadingAbort, statementOcr, type ReadingProgress } from "./statementOcr";
 
 export type StatementDocument = { statement: CardStatement; requiresReview: boolean; extractedText: string; observations: string[]; blockingReason?: string; sourceType: NonNullable<CardStatement["sourceType"]> };
+type StatementFileReading = StatementDocument & { additionalStatements?: StatementDocument[] };
 type ReadOptions = { signal?: AbortSignal; onProgress?: ReadingProgress; cachedStatements?: CardStatement[] };
-export async function readStatementDocument(file: File, options: ReadOptions = {}): Promise<StatementDocument> {
+export async function readStatementDocument(file: File, options: ReadOptions = {}): Promise<StatementFileReading> {
   const { signal, onProgress } = options;
   if (file.size > 25 * 1024 * 1024) throw new Error("Envie um PDF, uma imagem ou um Excel de até 25 MB.");
   const bytes = await file.arrayBuffer(), header = new Uint8Array(bytes.slice(0, 16));
@@ -24,12 +25,21 @@ export async function readStatementDocument(file: File, options: ReadOptions = {
   if (xlsx) {
     onProgress?.({ message: "Lendo movimentações da planilha…" });
     const { readStatementExcel } = await import("./readStatementExcel");
-    const document = await abortableReading(readStatementExcel(bytes, file.name, fingerprint), signal);
+    const groups = await abortableReading(readStatementExcel(bytes, file.name, fingerprint), signal);
     checkReadingAbort(signal);
-    return {
-      ...document, sourceType, requiresReview: true,
-      observations: ["Confira as linhas e complete o banco, o final do cartão e o vencimento se a planilha não informar esses dados."],
-    };
+    const [first, ...additionalStatements] = groups.map((document, index): StatementDocument => {
+      const cachedGroup = options.cachedStatements?.find(s => s.fingerprint === document.statement.fingerprint);
+      return {
+        ...document, statement: cachedGroup || document.statement, sourceType, requiresReview: !cachedGroup,
+        observations: [
+          ...(groups.length > 1 ? [`Fatura ${index + 1} de ${groups.length} na planilha · ${document.statement.cardLabel}`] : []),
+          ...(document.statement.excelCardReference && !document.statement.cardLast4
+            ? ["O final do cartão pode ser informado depois da conferência. Ele é obrigatório para gerar despesas."]
+            : []),
+        ],
+      };
+    });
+    return { ...first, additionalStatements };
   }
   const pages: PdfPage[] = [];
   let usedOcr = false, ocrPages = 0, ocr: Awaited<ReturnType<typeof statementOcr>> | undefined;

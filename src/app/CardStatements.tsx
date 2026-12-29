@@ -86,6 +86,7 @@ export default function CardStatements({ entries, centers = previewCenters, cate
   const [queueLocked, setQueueLocked] = useState(false), [importJobs, setImportJobs] = useState<ImportJob[]>([]);
   const [readingProgress, setReadingProgress] = useState({ message: "", percent: undefined as number | undefined });
   const [pendingDocument, setPendingDocument] = useState<{ document: StatementDocument; file: File } | null>(null);
+  const [missingCardFinal, setMissingCardFinal] = useState("");
   const [dragging, setDragging] = useState(false);
   const importQueue = useRef<{ id: string; file: File }[]>([]), queueRunning = useRef(false), dragDepth = useRef(0);
   const readingAbort = useRef<AbortController | null>(null), resolveReview = useRef<((statement: CardStatement | null) => void) | null>(null);
@@ -132,7 +133,7 @@ export default function CardStatements({ entries, centers = previewCenters, cate
       if (filter === "refunded" && d?.status !== "refunded") return false;
       if (filter === "reviewed" && !reviewIsComplete(t, d)) return false;
     }
-    return normalizeStatementText(`${t.description} ${t.detail} ${decisions[t.id]?.costCenter || ""}`).includes(normalizeStatementText(search));
+    return normalizeStatementText(`${t.description} ${t.detail} ${decisions[t.id]?.costCenter || t.excelClassification?.costCenter || ""}`).includes(normalizeStatementText(search));
   });
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const currentPage = Math.min(page, pageCount);
@@ -142,6 +143,18 @@ export default function CardStatements({ entries, centers = previewCenters, cate
   useEffect(() => { setPage(previous => Math.min(previous, pageCount)); }, [pageCount]);
   const draftCategories = categories ? categories.filter(c => c.unit === draft.costCenter && (!c.kind || c.kind === "despesa")).map(c => c.name) : genericCategories;
   const draftCenters = effectiveCenters.filter(c => draft.nature === "PF" ? normalizeStatementText(c) === "pessoa fisica" : draft.nature === "PJ" ? normalizeStatementText(c) !== "pessoa fisica" : true);
+  function excelDraft(transaction: StatementTransaction): ReviewDecision {
+    const imported = transaction.excelClassification;
+    if (!imported) return emptyDecision();
+    const centerOptions = effectiveCenters.filter(center => normalizeStatementText(center) === normalizeStatementText(imported.costCenter) ||
+      (!imported.costCenter && imported.nature === "PF" && normalizeStatementText(center) === "pessoa fisica"));
+    const center = centerOptions.length === 1 ? centerOptions[0] : "";
+    const nature = imported.nature || (center ? normalizeStatementText(center) === "pessoa fisica" ? "PF" : "PJ" : "");
+    const costCenter = center && (normalizeStatementText(center) === "pessoa fisica") === (nature === "PF") ? center : "";
+    const allowedCategories = costCenter ? categories ? categories.filter(c => c.unit === costCenter && (!c.kind || c.kind === "despesa")).map(c => c.name) : genericCategories : [];
+    const categoryOptions = [...new Set(allowedCategories.filter(name => normalizeStatementText(name) === normalizeStatementText(imported.category)))];
+    return { ...emptyDecision(), nature, costCenter, category: categoryOptions.length === 1 ? categoryOptions[0] : "", note: imported.note };
+  }
   const storageKey = (s: CardStatement) => `fincore.statement.v1.${storageScope}.${s.fingerprint}`;
   useEffect(() => () => { cancelled.current = true; readingAbort.current?.abort(); importQueue.current = []; resolveReview.current?.(null); if (pdfUrlRef.current) URL.revokeObjectURL(pdfUrlRef.current); }, []);
   function persistWorkspace(next: CardWorkspace) {
@@ -159,7 +172,7 @@ export default function CardStatements({ entries, centers = previewCenters, cate
   }
   async function activateStatement(input: CardStatement, original?: File, request = ++activationRequest.current) {
     const parsed = identifyStatement(input);
-    setBusy(true); setSelectedId(""); setRefundOpen(false); setSummaryOpen(false); setFilter("all"); setSearch(""); setWorkspaceView("review"); setIntegrationError("");
+    setBusy(true); setSelectedId(""); setMissingCardFinal(""); setRefundOpen(false); setSummaryOpen(false); setFilter("all"); setSearch(""); setWorkspaceView("review"); setIntegrationError("");
     setStatement(parsed); setDecisions(restoredWithApplied(parsed, standalone ? workspaceRef.current.applied : [], {}, standalone ? workspaceRef.current.refunds || [] : [])); setRemoteApplied([]); setRemoteRefunds([]); setRefundsReady(standalone); setRegistryReady(standalone);
     if (pdfUrlRef.current) URL.revokeObjectURL(pdfUrlRef.current);
     pdfUrlRef.current = ""; setPdfUrl("");
@@ -170,11 +183,22 @@ export default function CardStatements({ entries, centers = previewCenters, cate
       if (!file) { try { file = await cachedStatementFile(storageScope, parsed.fingerprint) || undefined; } catch { /* Metadata and decisions remain usable without the original PDF. */ } }
       if (request !== activationRequest.current || cancelled.current) return;
       if (file && !cancelled.current) { const url = URL.createObjectURL(file); pdfUrlRef.current = url; setPdfUrl(url); }
-      if (!standalone && loadApplied) {
+      if (!standalone && loadApplied && /^\d{4}$/.test(parsed.cardLast4)) {
         try { const records = await loadApplied(statementCardKey(parsed), parsed.dueDate); if (!cancelled.current && request === activationRequest.current) { setRemoteApplied(records.applied); setRemoteRefunds(records.refunds || []); setRefundsReady(Boolean(records.refundsReady)); setDecisions(restoredWithApplied(parsed, records.applied, records.drafts, records.refunds || [])); setRegistryReady(true); } }
         catch (e) { if (request === activationRequest.current) setIntegrationError(errorMessage(e)); }
       }
     } finally { if (!cancelled.current && request === activationRequest.current) setBusy(false); }
+  }
+  async function completeCardIdentification() {
+    if (!statement || statement.cardLast4 || !/^\d{4}$/.test(missingCardFinal) || queueLocked || applying || busy) return;
+    const candidates = workspace.statements.filter(s => s.bankCode === statement.bankCode && s.cardLast4 === missingCardFinal);
+    const masks = [...new Set(candidates.flatMap(s => s.maskedCardNumber ? [s.maskedCardNumber] : []))];
+    if (masks.length > 1) { setError("Existe mais de um cartão com esse final. Importe a fatura original para identificar o cartão pela numeração mascarada."); return; }
+    setError("");
+    try {
+      await activateStatement({ ...statement, cardLast4: missingCardFinal, maskedCardNumber: masks[0],
+        transactions: statement.transactions.map(t => ({ ...t, cardLast4: missingCardFinal })) });
+    } catch (error) { setError(errorMessage(error)); }
   }
   useEffect(() => {
     if (!selectedId && !summaryOpen && !removeOpen && !pendingDocument) return;
@@ -212,17 +236,24 @@ export default function CardStatements({ entries, centers = previewCenters, cate
         try {
           const result = await readStatementDocument(job.file, { signal: controller.signal, onProgress: progress => { if (!cancelled.current && !controller.signal.aborted) setReadingProgress({ message: progress.message, percent: progress.percent }); }, cachedStatements: workspaceRef.current.statements });
           if (cancelled.current || controller.signal.aborted) continue;
-          let parsed: CardStatement | null = result.statement;
-          if (result.requiresReview) {
-            setBusy(false); updateImportJob(job.id, "review");
-            parsed = await new Promise<CardStatement | null>(resolve => { resolveReview.current = resolve; setPendingDocument({ document: result, file: job.file }); });
-            resolveReview.current = null; setPendingDocument(null);
+          const documents = [result, ...(result.additionalStatements || [])];
+          let imported = 0, resumed = false;
+          for (const document of documents) {
+            if (cancelled.current || controller.signal.aborted) break;
+            let parsed: CardStatement | null = document.statement;
+            if (document.requiresReview) {
+              setBusy(false); updateImportJob(job.id, "review");
+              parsed = await new Promise<CardStatement | null>(resolve => { resolveReview.current = resolve; setPendingDocument({ document, file: job.file }); });
+              resolveReview.current = null; setPendingDocument(null);
+            }
+            if (!parsed || cancelled.current || controller.signal.aborted) continue;
+            resumed ||= Object.keys(restoreDecisions(storageKey(parsed), parsed)).length > 0;
+            await activateStatement(parsed, job.file, request);
+            imported++;
           }
-          if (!parsed || cancelled.current || controller.signal.aborted) { if (!cancelled.current) updateImportJob(job.id, "cancelled"); continue; }
-          const restored = restoreDecisions(storageKey(parsed), parsed);
-          await activateStatement(parsed, job.file, request);
-          updateImportJob(job.id, "done");
-          if (Object.keys(restored).length) setNotice("Fatura já conferida neste navegador. Seu rascunho foi recuperado; os itens não foram duplicados.");
+          if (cancelled.current) continue;
+          updateImportJob(job.id, imported ? "done" : "cancelled", documents.length > 1 ? `${imported} de ${documents.length} faturas importadas.` : undefined);
+          if (resumed) setNotice("Fatura já conferida neste navegador. Seu rascunho foi recuperado.");
         } catch (e) {
           if (!cancelled.current) {
             if (controller.signal.aborted || (e instanceof Error && e.name === "AbortError")) updateImportJob(job.id, "cancelled");
@@ -297,13 +328,14 @@ export default function CardStatements({ entries, centers = previewCenters, cate
   }
   function recognizePurchase() {
     if (!statement || !selected || appliedByKey.has(selected.sourceKey!) || refundDecision(selected, refunds)) return;
-    const next = { ...decisions, [selected.id]: { ...emptyDecision(), note: draft.note } };
+    const next = { ...decisions, [selected.id]: { ...excelDraft(selected), note: draft.note } };
     try { localStorage.setItem(storageKey(statement), JSON.stringify({ version: 1, fingerprint: statement.fingerprint, decisions: next })); }
     catch { setNotice("A alteração está nesta sessão; o navegador não permitiu salvar o rascunho."); }
     setDecisions(next); setDraft(next[selected.id]); setError("");
   }
   async function saveRefund(refund: CardRefund) {
     if (!statement || !selected || busy || applyingRef.current) throw new Error("Aguarde a operação atual terminar.");
+    if (!statement.cardLast4) throw new Error("Informe o final do cartão antes de registrar o estorno.");
     validateCardRefund(refund, appliedRecords, refunds);
     if (!standalone && (!refundsReady || !onSaveRefund)) throw new Error("O registro de estornos ainda não foi habilitado no banco deste ambiente.");
     applyingRef.current = true; setApplying(true);
@@ -353,7 +385,7 @@ export default function CardStatements({ entries, centers = previewCenters, cate
     <div className="cs-preview-note"><LockKeyhole size={15} /><span><strong>{standalone ? "Ambiente local." : "Conferência de faturas."}</strong> {standalone ? "A leitura e os lançamentos gerados ficam neste navegador, sem alterar produção." : "A leitura ocorre no navegador. Somente a confirmação cria novas despesas no sistema."}</span></div>
     <input ref={fileInput} hidden type="file" multiple accept={statementFileAccept} aria-label="Importar fatura em Excel, PDF ou imagem" onChange={e => { const files = Array.from(e.target.files || []); e.target.value = ""; if (files.length) void importFiles(files); }} />
     <input ref={comparisonInput} hidden type="file" accept=".xlsx" aria-label="Carregar Excel de lançamentos" onChange={async e => { const f = e.target.files?.[0]; e.target.value = ""; if (!f) return; setBusy(true); setError(""); try { const rows = await readComparisonExcel(f); setBaseline(rows); setBaselineName(f.name); setNotice(`${rows.length} lançamentos carregados para comparação local. A cobertura depende do período e dos filtros da exportação.`); } catch (error) { setError(errorMessage(error)); } finally { setBusy(false); } }} />
-    <button className="cs-drop-zone" disabled={busy || applying || queueLocked} onClick={() => fileInput.current?.click()}><Upload size={21} /><span><strong>{dragging ? "Solte os arquivos para importar" : "Arraste suas faturas aqui ou clique para selecionar"}</strong><small>Excel (.xlsx), PDF, PNG, JPG e WebP · até 25 MB por arquivo · cada arquivo corresponde a uma fatura</small></span></button>
+    <button className="cs-drop-zone" disabled={busy || applying || queueLocked} onClick={() => fileInput.current?.click()}><Upload size={21} /><span><strong>{dragging ? "Solte os arquivos para importar" : "Arraste suas faturas aqui ou clique para selecionar"}</strong><small>Excel (.xlsx), PDF, PNG, JPG e WebP · até 25 MB por arquivo</small></span></button>
     {importJobs.length > 0 && <section className="cs-import-jobs" aria-label="Arquivos da importação"><header><strong>{queueLocked ? "Importação em andamento" : "Resultado da importação"}</strong>{queueLocked ? <button className="cs-button cs-secondary" onClick={cancelImportQueue}>Cancelar lote</button> : <button aria-label="Ocultar resultado da importação" onClick={() => setImportJobs([])}><X size={16} /></button>}</header>{busy && readingProgress.message && <p role="status" aria-live="polite"><LoaderCircle size={14} className="cs-spin" />{readingProgress.message}{readingProgress.percent !== undefined ? ` ${readingProgress.percent}%` : ""}</p>}<ul>{importJobs.map(job => <li key={job.id} className={`cs-import-job-${job.status}`}><span>{job.name}</span><strong>{({ waiting: "Na fila", reading: "Lendo…", review: "Aguardando conferência", done: "Importada", cancelled: "Cancelada", error: "Não importada" })[job.status]}</strong>{job.message && <small>{job.message}</small>}</li>)}</ul></section>}
     {error && <div className="cs-message cs-message-error" role="alert"><AlertCircle size={17} /><span>{error}</span><button aria-label="Fechar aviso" onClick={() => setError("")}><X size={15} /></button></div>}
     {notice && <div className="cs-message" role="status"><CheckCircle2 size={17} /><span>{notice}</span><button aria-label="Fechar mensagem" onClick={() => setNotice("")}><X size={15} /></button></div>}
@@ -373,13 +405,18 @@ export default function CardStatements({ entries, centers = previewCenters, cate
       <div className="cs-summary-strip"><FileText size={16} /><span>Total a pagar: <strong>{statement.invoiceTotalCents === null ? "Não identificado" : money(statement.invoiceTotalCents)}</strong></span><i /> <span>Saldo anterior: <strong>{statement.previousBalanceCents === null ? "—" : money(statement.previousBalanceCents)}</strong></span><i /><span>Pagamentos: <strong>{statement.paymentsTotalCents === null ? "—" : money(statement.paymentsTotalCents)}</strong></span>{pdfUrl && statement.sourceType === "xlsx" ? <a href={pdfUrl} download={statement.fileName}>Baixar Excel original <ArrowRight size={13} /></a> : pdfUrl ? <a href={pdfUrl} target="_blank" rel="noreferrer">{statement.sourceType === "image" ? "Ver imagem original" : "Ver PDF original"} <ArrowRight size={13} /></a> : <span>Reimporte o arquivo para consultar o original.</span>}</div>
       <div className="cs-workspace-tabs"><button className={workspaceView === "review" ? "cs-workspace-tab-active" : ""} onClick={() => setWorkspaceView("review")}>Conferência da fatura</button><button className={workspaceView === "entries" ? "cs-workspace-tab-active" : ""} onClick={() => setWorkspaceView("entries")}>Lançamentos gerados <span>{generatedEntries.length}</span></button></div>
       {statement.warnings.map((w, i) => <div className="cs-message cs-message-warning" role="alert" key={i}><AlertCircle size={17} /><span>{w}</span></div>)}
+      {!statement.cardLast4 && statement.excelCardReference && <form className="cs-message cs-message-warning cs-card-identification" onSubmit={event => { event.preventDefault(); void completeCardIdentification(); }}>
+        <AlertCircle size={17} /><span>Você já pode classificar os itens. Informe o final do cartão para gerar despesas.</span>
+        <label className="cs-form-label">Final do cartão<input value={missingCardFinal} onChange={event => setMissingCardFinal(event.target.value.replace(/\D/g, ""))} inputMode="numeric" maxLength={4} /></label>
+        <button className="cs-button cs-secondary" disabled={!/^\d{4}$/.test(missingCardFinal) || busy || applying || queueLocked}>Salvar final do cartão</button>
+      </form>}
       {workspaceView === "entries" ? <GeneratedCardEntries entries={generatedEntries} standalone={standalone} onBack={() => setWorkspaceView("review")} /> : <div className="cs-main-grid"><section className="cs-panel cs-transactions"><header className="cs-panel-heading"><div><h2>Conferência da fatura <span>{current.length}</span></h2><p>Valide os itens e confira possíveis lançamentos existentes.</p></div><span className="cs-file-chip"><FileText size={13} /> {statement.sourceType === "xlsx" ? "Planilha Excel" : `${statement.pageCount} páginas`}</span></header>
         <div className={`cs-comparison-note ${sourceEntries ? "cs-comparison-ready" : ""}`}><Landmark size={17} /><div><strong>{sourceEntries ? `${sourceEntries.filter(e => !e.kind || e.kind.toLowerCase() === "despesa").length} despesas ${standalone ? "na base local de comparação" : "consultadas automaticamente no sistema"}` : "Aguardando os lançamentos do sistema"}</strong><p>{standalone ? "Esta comparação usa lançamentos locais e o Excel opcional. Os dados de produção não são consultados." : "A comparação considera as despesas acessíveis nesta sessão. Confirme os vínculos sugeridos para evitar duplicação."}</p></div></div>
         <div className="cs-filter-row"><div className="cs-tabs" role="tablist" aria-label="Filtrar movimentações">{([["all", "Todos", current.length], ["pending", "A validar", pending], ["matches", "Correspondências", current.filter(t => matches[t.id]?.matches.length).length], ["reviewed", "Validados", reviewed.length], ["unrecognized", "Não reconhecidas", unrecognized.length], ["refunded", "Estornadas", refunded.length]] as const).map(([value, label, count]) => <button key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)} className={filter === value ? "cs-tab-active" : ""}>{label}<span>{count}</span></button>)}</div><label className="cs-search"><Search size={15} /><input aria-label="Buscar compra" placeholder="Buscar compra…" value={search} onChange={e => setSearch(e.target.value)} /></label></div>
         <div className="cs-extra-filters"><select aria-label="Tipo de visualização" value={filter} onChange={e => setFilter(e.target.value as Filter)}><option value="all">Movimentações atuais</option><option value="pending">Pendentes de validação</option><option value="new" disabled={!sourceEntries}>Sem correspondência na base</option><option value="matches">Possíveis correspondências</option><option value="reviewed">Validados</option><option value="unrecognized">Não reconhecidos</option><option value="refunded">Estornadas</option><option value="future">Parcelas de próximas faturas</option><option value="payments">Pagamentos da fatura</option></select><small>{filter === "future" || filter === "payments" ? "Exibidos separadamente; não entram nas despesas atuais." : `${filtered.length} ${filtered.length === 1 ? "item" : "itens"} nesta visualização`}</small></div>
         <div className="cs-table-scroll"><table className="cs-table"><thead><tr><th>DATA</th><th>ESTABELECIMENTO / DESCRIÇÃO</th><th>VALOR</th><th>SITUAÇÃO</th><th><span className="cs-sr-only">Ação</span></th></tr></thead><tbody>{pageItems.map(t => {
           const d = decisions[t.id], status = stateLabel(t, d, matches[t.id], appliedByKey.get(t.sourceKey!));
-          return <tr key={t.id} className="cs-clickable-row" onClick={() => { if (busy || applying || queueLocked) return; setDraft(decisions[t.id] || emptyDecision()); setSelectedId(t.id); setError(""); }}>
+          return <tr key={t.id} className="cs-clickable-row" onClick={() => { if (busy || applying || queueLocked) return; setDraft(decisions[t.id] || excelDraft(t)); setSelectedId(t.id); setError(""); }}>
             <td className="cs-date">{dateLabel(t.date).slice(0, 5)}<small>{t.date.slice(0, 4)}</small></td>
             <td><button className="cs-merchant"><span className={`cs-merchant-icon ${t.kind === "credit" || t.kind === "payment" ? "cs-credit-icon" : ""}`}>{t.kind === "credit" || t.kind === "payment" ? <ArrowDownLeft size={17} /> : t.kind === "fee" ? <Landmark size={17} /> : <ReceiptText size={17} />}</span><span><strong>{t.description}</strong><small>{d?.costCenter ? `${d.nature || "Sem natureza"} · ${d.costCenter} · ${d.category}` : `${kindLabel[t.kind]}${t.installment ? ` · parcela ${t.installment}` : ""}${t.detail ? ` · ${t.detail}` : ""}`}</small></span></button></td>
             <td className={`cs-value ${t.amountCents < 0 ? "cs-credit-value" : ""}`}>{money(t.amountCents)}</td>
@@ -419,7 +456,9 @@ export default function CardStatements({ entries, centers = previewCenters, cate
       {sourceEntries === null || sourceEntries === undefined ? <div className="cs-inline-note"><CircleHelp size={16} /> Sem base de comparação. A classificação abaixo é um rascunho; ainda não sabemos se esta despesa já foi lançada.</div> : !matches[selected.id]?.matches.length && <div className="cs-inline-note"><Search size={16} /> Não encontramos correspondência na base carregada. Confira o período e os filtros antes de criar uma despesa.</div>}
       {!!matches[selected.id]?.matches.length && <div className="cs-match-section"><h3>{matches[selected.id].status === "ambiguous" ? "Possível duplicidade: confira os candidatos" : "Lançamentos possivelmente correspondentes"}</h3>{matches[selected.id].matches.slice(0, 8).map(m => <div key={m.entry.id} className="cs-match-card"><strong>{m.entry.description}</strong><span>{dateLabel(m.entry.date)} · {money(Math.round(m.entry.amount * 100))} · {m.entry.unit || "Sem centro"}</span><small>{m.reason}</small><button onClick={() => saveDecision({ ...emptyDecision(), status: "linked", linkedEntryId: m.entry.id, costCenter: m.entry.unit || "", category: m.entry.category || "", nature: normalizeStatementText(m.entry.unit || "") === "pessoa fisica" ? "PF" : "", note: draft.note })}>Confirmar vínculo existente <Check size={13} /></button></div>)}</div>}
       {!!matches[selected.id]?.matches.length && <label className="cs-confirm-new"><input type="checkbox" checked={Boolean(draft.confirmedNew)} onChange={e => setDraft({ ...draft, confirmedNew: e.target.checked })} />Esta é uma nova despesa, diferente dos lançamentos sugeridos.</label>}
-      <h3 className="cs-form-heading">Como distribuir esta despesa?</h3><div className="cs-nature-options">{([{ value: "PJ", label: "Pessoa jurídica", caption: "Despesa da empresa", Icon: Building2 }, { value: "PF", label: "Pessoa física", caption: "Despesa pessoal", Icon: UserRound }] as const).map(({ value, label, caption, Icon }) => <button key={value} aria-pressed={draft.nature === value} onClick={() => setDraft({ ...draft, nature: value, costCenter: "", category: "", status: "pending", linkedEntryId: undefined })} className={draft.nature === value ? "cs-nature-selected" : ""}><Icon size={20} /><strong>{label}</strong><small>{caption}</small>{draft.nature === value && <CheckCircle2 size={15} />}</button>)}</div>
+      <h3 className="cs-form-heading">Como distribuir esta despesa?</h3>
+      {selected.excelClassification && [selected.excelClassification.nature, selected.excelClassification.costCenter, selected.excelClassification.category].some(Boolean) && <div className="cs-inline-note"><FileText size={16} /><span>Na planilha constam {[selected.excelClassification.nature, selected.excelClassification.costCenter, selected.excelClassification.category].filter(Boolean).join(" · ")}. Confira as sugestões e complete os campos vazios.</span></div>}
+      <div className="cs-nature-options">{([{ value: "PJ", label: "Pessoa jurídica", caption: "Despesa da empresa", Icon: Building2 }, { value: "PF", label: "Pessoa física", caption: "Despesa pessoal", Icon: UserRound }] as const).map(({ value, label, caption, Icon }) => <button key={value} aria-pressed={draft.nature === value} onClick={() => { if (draft.nature !== value) setDraft({ ...draft, nature: value, costCenter: "", category: "", status: "pending", linkedEntryId: undefined }); }} className={draft.nature === value ? "cs-nature-selected" : ""}><Icon size={20} /><strong>{label}</strong><small>{caption}</small>{draft.nature === value && <CheckCircle2 size={15} />}</button>)}</div>
       <label className="cs-form-label">Centro de custo<select aria-label="Centro de custo da despesa" disabled={!draft.nature} value={draft.costCenter} onChange={e => setDraft({ ...draft, costCenter: e.target.value, category: "" })}><option value="">{draft.nature ? "Selecione o centro de custo" : "Escolha PJ ou PF primeiro"}</option>{draftCenters.map(c => <option key={c}>{c}</option>)}</select></label>
       <label className="cs-form-label">Categoria<select aria-label="Categoria da despesa" disabled={!draft.costCenter} value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })}><option value="">Selecione a categoria</option>{[...new Set(draftCategories)].map(c => <option key={c}>{c}</option>)}</select></label>
       {suggestedCategory(selected) && !draft.category && draftCategories.includes(suggestedCategory(selected)) && <button className="cs-suggestion" disabled={!draft.costCenter} onClick={() => setDraft({ ...draft, category: suggestedCategory(selected) })}>Sugestão pela descrição: {suggestedCategory(selected)} <Check size={13} /></button>}

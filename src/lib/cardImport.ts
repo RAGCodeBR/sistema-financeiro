@@ -13,7 +13,7 @@ export type ImportPlanItem = { transaction: StatementTransaction; decision: Revi
 export type StatementImportPlan = { statement: CardStatement; decisions: Record<string, ReviewDecision>; payment: StatementPayment; items: ImportPlanItem[]; newEntries: ImportPlanItem[]; links: ImportPlanItem[]; offsets: ImportPlanItem[]; alreadyApplied: AppliedStatementItem[]; settlements: ComparisonEntry[]; heldCount: number; refundedCount: number; blockers: string[] };
 export type ConfirmStatementPayload = ReturnType<typeof importPayload>;
 export type ConfirmStatementResult = { createdEntries: StatementImportEntry[]; existingEntries?: StatementImportEntry[]; applied: AppliedStatementItem[]; alreadyAppliedCount: number; settledCount?: number };
-export const statementCardKey = (s: CardStatement) => `${s.bankCode || "itau"}:${s.maskedCardNumber || s.cardLast4}`;
+export const statementCardKey = (s: CardStatement) => `${s.bankCode || "itau"}:${s.maskedCardNumber || s.cardLast4 || (s.excelCardReference ? `planilha:${s.excelCardReference}` : "")}`;
 export const sourceKeyString = (value: unknown) => typeof value === "string" ? JSON.stringify(JSON.parse(value)) : JSON.stringify(value);
 const merchantKey = (text: string) => text.trim().replace(/\s+/g, " ").toUpperCase();
 

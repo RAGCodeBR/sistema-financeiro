@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Check, FileText, Plus, Trash2, X } from "lucide-react";
-import { brlCents, type CardStatement, type StatementTransaction } from "../lib/cardStatement";
+import { brlCents, normalizeStatementText, type CardStatement, type StatementTransaction } from "../lib/cardStatement";
 import { statementBanks, statementCardLabel } from "../lib/cardBanks";
 import { validateAssistedStatement } from "../lib/genericStatement";
 import { statementCardKey } from "../lib/cardImport";
@@ -12,13 +12,20 @@ const amount = (value: number | null) => value === null ? "" : (value / 100).toL
 const kinds = { purchase: "Compra", fee: "Encargo", credit: "Crédito / estorno", payment: "Pagamento da fatura", future: "Parcela futura" };
 export default function StatementReadingReview({ document: read, file, existing, onCancel, onConfirm }: Props) {
   const isExcel = read.sourceType === "xlsx";
-  const [meta, setMeta] = useState({ ...read.statement, reviewedExtraction: false });
+  const cards = [...new Map(existing.filter(s => s.cardLast4).map(s => [statementCardKey(s), s])).values()];
+  const [meta, setMeta] = useState(() => {
+    const statement = read.statement;
+    const sameCard = cards.filter(s => (s.bankCode || "itau") === statement.bankCode && (statement.cardLast4
+      ? s.cardLast4 === statement.cardLast4 && (!statement.maskedCardNumber || statement.maskedCardNumber === s.maskedCardNumber)
+      : statement.excelCardReference && normalizeStatementText(s.cardLabel || "") === statement.excelCardReference));
+    const saved = isExcel && sameCard.length === 1 ? sameCard[0] : undefined;
+    return { ...statement, ...(saved && { cardLast4: saved.cardLast4, maskedCardNumber: saved.maskedCardNumber }), reviewedExtraction: false };
+  });
   const [totals, setTotals] = useState({ currentTotalCents: amount(meta.currentTotalCents), invoiceTotalCents: amount(meta.invoiceTotalCents), previousBalanceCents: amount(meta.previousBalanceCents), paymentsTotalCents: amount(meta.paymentsTotalCents) });
   const [items, setItems] = useState<EditableItem[]>(() => meta.transactions.map(t => ({ ...t, amount: amount(t.amountCents) })));
   const [error, setError] = useState(""), [originalUrl, setOriginalUrl] = useState(""), [page, setPage] = useState(1);
   const [sourceVisible, setSourceVisible] = useState(false);
   useEffect(() => { const url = URL.createObjectURL(file); setOriginalUrl(url); return () => URL.revokeObjectURL(url); }, [file]);
-  const cards = [...new Map(existing.map(s => [statementCardKey(s), s])).values()];
   const sum = useMemo(() => items.filter(t => !["payment", "future"].includes(t.kind)).reduce((value, t) => { try { return value + brlCents(t.amount); } catch { return value; } }, 0), [items]);
   const pageCount = Math.max(1, Math.ceil(items.length / 10)), currentPage = Math.min(page, pageCount);
   function update(id: string, field: keyof EditableItem, value: string | number) { setItems(old => old.map(t => t.id === id ? { ...t, [field]: value } : t)); setError(""); }
@@ -38,7 +45,7 @@ export default function StatementReadingReview({ document: read, file, existing,
   return <div className="cs-modal-backdrop cs-assist-backdrop"><section role="dialog" aria-modal="true" aria-labelledby="cs-reading-title" className="cs-review-dialog cs-assist-dialog">
     <header><div><div className="cs-eyebrow">{isExcel ? "PLANILHA EXCEL" : read.statement.readingMethod === "ocr" ? "LEITURA DE IMAGEM" : "NOVO MODELO DE FATURA"}</div><h2 id="cs-reading-title">Conferir dados da leitura</h2><p className="cs-reading-file">{file.name} · {isExcel ? `${items.length} movimentação(ões)` : `${meta.pageCount} página(s)`}</p></div><button aria-label="Cancelar revisão da leitura" onClick={onCancel}><X size={20} /></button></header>
     <div className="cs-dialog-body">
-      <div className="cs-message cs-message-warning"><AlertCircle size={18} /><span>Revise a identificação, os totais e todos os itens com o original. Esta etapa não cria lançamentos. A classificação PJ/PF será feita depois, por despesa.</span></div>
+      <div className="cs-message cs-message-warning"><AlertCircle size={18} /><span>{isExcel ? "Confira os dados da fatura e as movimentações. As sugestões de classificação da planilha aparecerão na próxima etapa para sua aprovação." : "Revise a identificação, os totais e todos os itens com o original. Esta etapa não cria lançamentos. A classificação PJ/PF será feita depois, por despesa."}</span></div>
       {read.observations.map((text, i) => <p className="cs-reading-observation" key={i}>{text}</p>)}
       {read.blockingReason && <div className="cs-message cs-message-error" role="alert">{read.blockingReason}</div>}
       <div className="cs-reading-actions"><button className="cs-button cs-secondary" onClick={() => setSourceVisible(!sourceVisible)}><FileText size={15} />{isExcel ? sourceVisible ? "Ocultar linhas extraídas" : "Ver linhas extraídas" : sourceVisible ? "Ocultar original e texto" : "Conferir original e texto"}</button>{originalUrl && (isExcel ? <a className="cs-button cs-secondary" href={originalUrl} download={file.name}>Baixar planilha original</a> : <a className="cs-button cs-secondary" href={originalUrl} target="_blank" rel="noreferrer">Abrir documento original</a>)}</div>
@@ -61,6 +68,6 @@ export default function StatementReadingReview({ document: read, file, existing,
       <div className="cs-pagination"><span>{items.length} itens · Página {currentPage} de {pageCount}</span><nav aria-label="Paginação da leitura"><button disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Anterior</button><button disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)}>Próxima</button></nav></div>
       <label className="cs-confirm-new"><input type="checkbox" checked={Boolean(meta.reviewedExtraction)} onChange={e => setMeta({ ...meta, reviewedExtraction: e.target.checked })} /> {isExcel ? "Conferi todas as movimentações com a planilha original." : "Conferi os dados, todas as páginas e todos os itens com o documento original."}</label>
       {error && <div className="cs-message cs-message-error" role="alert">{error}</div>}
-    </div><footer><button className="cs-button cs-secondary" onClick={onCancel}>Cancelar este arquivo</button><button className="cs-button cs-primary" disabled={!meta.reviewedExtraction || Boolean(read.blockingReason)} onClick={confirm}><Check size={16} /> Usar dados conferidos</button></footer>
+    </div><footer><button className="cs-button cs-secondary" onClick={onCancel}>{isExcel ? "Pular esta fatura" : "Cancelar este arquivo"}</button><button className="cs-button cs-primary" disabled={!meta.reviewedExtraction || Boolean(read.blockingReason)} onClick={confirm}><Check size={16} /> Usar dados conferidos</button></footer>
   </section></div>;
 }

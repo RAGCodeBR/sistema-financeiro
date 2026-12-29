@@ -90,6 +90,10 @@
 .cs-message > button { display: flex; padding: 3px; }
 .cs-message-error { background: #fff0f0; color: #aa4141; border-color: #f5d6d6; }
 .cs-message-warning { background: #fff8eb; color: #936821; border-color: #f4e4c7; }
+.cs-card-identification { flex-wrap: wrap; }
+.cs-card-identification > span { flex-basis: 220px; }
+.cs-card-identification .cs-form-label { width: 110px; margin-top: 0; }
+.cs-card-identification > .cs-button { align-self: end; padding: 9px 12px; }
 .cs-overview { display: grid; grid-template-columns: minmax(0, 260px) repeat(3, minmax(0, 1fr)); gap: 14px; }
 .cs-bank-card { display: flex; flex-direction: column; width: 100%; min-width: 0; aspect-ratio: 1.586; border-radius: 10px; background: radial-gradient(ellipse at 110% 100%, #204f85, transparent 65%), linear-gradient(135deg, #17365d, #102745); padding: 18px 20px; color: white; position: relative; overflow: hidden; min-height: 164px; }
 .cs-bank-card::after { content: ""; width: 170px; height: 170px; border: 1px solid #ffffff0b; border-radius: 100%; position: absolute; right: -56px; bottom: -87px; box-shadow: 0 0 0 17px #ffffff03, 0 0 0 35px #ffffff03; pointer-events: none; }

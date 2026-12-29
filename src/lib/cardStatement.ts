@@ -7,6 +7,7 @@ export type StatementTransaction = {
   page: number; sourceLine: string; detail: string; installment?: string;
   cardLast4?: string;
   sourceKey?: string;
+  excelClassification?: { nature: "" | "PF" | "PJ"; costCenter: string; category: string; note: string };
 };
 export type CardStatement = {
   fingerprint: string; fileName: string; pageCount: number; dueDate: string;
@@ -19,6 +20,7 @@ export type CardStatement = {
   readingMethod?: "validated" | "assisted" | "ocr";
   reviewedExtraction?: boolean;
   sourceType?: "pdf" | "image" | "xlsx";
+  excelCardReference?: string;
 };
 export type ComparisonEntry = {
   settlements?: import("./settlements").Payment[];
